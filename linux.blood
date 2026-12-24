@@ -1,0 +1,479 @@
+namespace blood_drive
+
+// Linux capture and input backends. Commands are invoked directly (never via a
+// shell) and inherit the environment, so provider keys are never passed on an
+// argv or logged here.
+
+fn short_err(text: str) -> str {
+    let t: str = text.trim().clone()
+    if t.len() > 200 { t[0..t.floor_char_boundary(200)].clone() } else { t.clone() }
+}
+
+fn run_capture_cmd(argv: Vec<str>, timeout_ns: u64, limit: u64) -> std.sys.BytesOutput needs { std.sys.Process } fails { ToolError } {
+    if argv.is_empty() { fail tool_error("empty command") }
+    let program: str = argv.get_cloned(0) ?? ""
+    let cmd: std.sys.Command = std.sys.command(program.clone())
+    for i in 1..argv.len() {
+        if argv.get_cloned(i) is .Some(a) { std.sys.arg(mut cmd, a) }
+    }
+    std.sys.timeout(mut cmd, timeout_ns)
+    let out: std.sys.BytesOutput = try { std.sys.run_bytes(cmd, limit)? } catch { std.sys.IoError { .. } => fail tool_error("could not run ${program}") }
+    match out.status {
+        .Code { code } => if code != 0 {
+            let err_text: str = try { std.text.from_utf8(out.stderr.clone())? } catch { std.Malformed { .. } => "(non-UTF-8 stderr)" }
+            let detail: str = short_err(err_text)
+            if detail.is_empty() {
+                fail tool_error("${program} exited with status ${code}")
+            } else {
+                fail tool_error("${program} exited with status ${code}: ${detail}")
+            }
+        },
+        .Signal { number } => fail tool_error("${program} was killed by signal ${number}"),
+        .Unknown => fail tool_error("${program} did not exit normally"),
+    }
+    if out.truncated { fail tool_error("${program} output exceeded ${limit} bytes") }
+    out
+}
+
+fn run_cmd_ok(argv: Vec<str>, timeout_ns: u64) needs { std.sys.Process } fails { ToolError } {
+    let _ = run_capture_cmd(argv, timeout_ns, 1_048_576u64)?
+}
+
+fn temp_png_path() -> str needs { std.sys.Clock } {
+    "/tmp/blood-drive-shot-${std.sys.Clock.now()}.png"
+}
+
+fn result_from_bytes(png: Vec<u8>, fallback_w: u64, fallback_h: u64, backend: str) -> CaptureResult {
+    let info: PngInfo = png_dimensions_or(png, fallback_w, fallback_h)
+    CaptureResult { png: png.clone(), width: info.width, height: info.height, backend: backend.clone() }
+}
+
+fn capture_grim(crop: Option<Region>) -> CaptureResult needs { std.sys.Process } fails { ToolError } {
+    let argv: Vec<str> = ["grim", "-t", "png"]
+    if crop is .Some(r) {
+        argv.push("-g")
+        argv.push("${r.x.to_u64()},${r.y.to_u64()} ${r.width.to_u64()}x${r.height.to_u64()}")
+    }
+    argv.push("-")
+    let out: std.sys.BytesOutput = run_capture_cmd(argv, 15_000_000_000u64, 64_000_000u64)?
+    let fw: u64 = if crop is .Some(r) { r.width.to_u64() } else { 0 }
+    let fh: u64 = if crop is .Some(r) { r.height.to_u64() } else { 0 }
+    result_from_bytes(out.stdout, fw, fh, "grim")
+}
+
+fn capture_temp_tool(backend: str, argv: Vec<str>, crop: Option<Region>) -> CaptureResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { ToolError } {
+    if crop is .Some(_) { fail tool_error("${backend} does not support region capture (use grim or unset BLOOD_DRIVE_REGION)") }
+    let tmp: str = temp_png_path()
+    let args: Vec<str> = argv.clone()
+    args.push(tmp.clone())
+    run_cmd_ok(args, 15_000_000_000u64)?
+    let png: Vec<u8> = try { std.sys.Fs.read(tmp)? } catch { std.sys.IoError { .. } => fail tool_error("${backend} did not write ${tmp}") }
+    let info: PngInfo = png_dimensions_or(png, 0, 0)
+    CaptureResult { png: png.clone(), width: info.width, height: info.height, backend: backend.clone() }
+}
+
+fn capture_x11_import(crop: Option<Region>) -> CaptureResult needs { std.sys.Process } fails { ToolError } {
+    let argv: Vec<str> = ["import", "-window", "root"]
+    if crop is .Some(r) {
+        argv.push("-crop")
+        argv.push("${r.width.to_u64()}x${r.height.to_u64()}+${r.x.to_u64()}+${r.y.to_u64()}")
+        argv.push("+repage")
+    }
+    argv.push("png:-")
+    let out: std.sys.BytesOutput = run_capture_cmd(argv, 15_000_000_000u64, 64_000_000u64)?
+    let fw: u64 = if crop is .Some(r) { r.width.to_u64() } else { 0 }
+    let fh: u64 = if crop is .Some(r) { r.height.to_u64() } else { 0 }
+    result_from_bytes(out.stdout, fw, fh, "x11-import")
+}
+
+fn capture_ffmpeg(info: PlatformInfo, crop: Option<Region>) -> CaptureResult needs { std.sys.Process } fails { ToolError } {
+    if crop is .None {
+        fail tool_error("ffmpeg x11grab needs BLOOD_DRIVE_REGION=x,y,w,h to know the screen size")
+    }
+    let r: Region = crop ?? Region { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }
+    let display: str = if info.x11_display.is_empty() { ":0.0" } else { info.x11_display.clone() }
+    let argv: Vec<str> = ["ffmpeg", "-loglevel", "error", "-f", "x11grab", "-video_size", "${r.width.to_u64()}x${r.height.to_u64()}", "-i", "${display}+${r.x.to_u64()},${r.y.to_u64()}", "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]
+    let out: std.sys.BytesOutput = run_capture_cmd(argv, 15_000_000_000u64, 64_000_000u64)?
+    result_from_bytes(out.stdout, r.width.to_u64(), r.height.to_u64(), "ffmpeg-x11grab")
+}
+
+fn helper_path(env_name: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(env_name) is .Some(p) && !p.trim().is_empty() { return p.trim().clone() }
+    fallback.clone()
+}
+
+fn capture_portal(crop: Option<Region>) -> CaptureResult needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+    if crop is .Some(_) { fail tool_error("portal screenshot does not support region capture yet") }
+    let script: str = helper_path("BLOOD_DRIVE_PORTAL_HELPER", "helpers/portal_bridge.py")
+    if !try { std.sys.Fs.exists(script)? } catch { std.sys.IoError { .. } => false } {
+        fail tool_error("portal helper not found at ${script} (set BLOOD_DRIVE_PORTAL_HELPER)")
+    }
+    let argv: Vec<str> = ["python3", script, "screenshot"]
+    let out: std.sys.BytesOutput = run_capture_cmd(argv, 60_000_000_000u64, 64_000_000u64)?
+    // Helper writes raw PNG bytes to stdout or a path in stderr? We standardize: stdout = PNG.
+    let png: Vec<u8> = out.stdout
+    if png.len() < 24 { fail tool_error("portal screenshot helper returned no PNG") }
+    let info: PngInfo = png_dimensions_or(png, 0, 0)
+    CaptureResult { png, width: info.width, height: info.height, backend: "portal-screenshot" }
+}
+
+pub fn linux_capture(name: str, info: PlatformInfo, crop: Option<Region>) -> CaptureResult needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
+    if name == "grim" { return capture_grim(crop)? }
+    if name == "gnome-screenshot" { return capture_temp_tool("gnome-screenshot", ["gnome-screenshot", "-f"], crop)? }
+    if name == "spectacle" { return capture_temp_tool("spectacle", ["spectacle", "-b", "-n", "-o"], crop)? }
+    if name == "x11-import" { return capture_x11_import(crop)? }
+    if name == "ffmpeg-x11grab" { return capture_ffmpeg(info, crop)? }
+    if name == "portal-screenshot" { return capture_portal(crop)? }
+    fail tool_error("unsupported Linux capture backend: ${name}")
+}
+
+fn xdotool_button(b: Button) -> str {
+    match b {
+        .Left => "1".clone(),
+        .Middle => "2".clone(),
+        .Right => "3".clone(),
+    }
+}
+
+fn xdotool_keysym(name: str) -> str {
+    let n: str = std.text.lower(name.trim())
+    if n == "enter" || n == "return" { return "Return".clone() }
+    if n == "tab" { return "Tab".clone() }
+    if n == "space" { return "space".clone() }
+    if n == "esc" || n == "escape" { return "Escape".clone() }
+    if n == "backspace" { return "BackSpace".clone() }
+    if n == "delete" || n == "del" { return "Delete".clone() }
+    if n == "insert" || n == "ins" { return "Insert".clone() }
+    if n == "home" { return "Home".clone() }
+    if n == "end" { return "End".clone() }
+    if n == "pageup" || n == "pgup" { return "Prior".clone() }
+    if n == "pagedown" || n == "pgdn" { return "Next".clone() }
+    if n == "up" { return "Up".clone() }
+    if n == "down" { return "Down".clone() }
+    if n == "left" { return "Left".clone() }
+    if n == "right" { return "Right".clone() }
+    if n == "plus" { return "plus".clone() }
+    if n == "minus" { return "minus".clone() }
+    if n == "comma" { return "comma".clone() }
+    if n == "period" || n == "dot" { return "period".clone() }
+    if n == "slash" { return "slash".clone() }
+    if n == "backslash" { return "backslash".clone() }
+    if n == "semicolon" { return "semicolon".clone() }
+    if n == "apostrophe" || n == "quote" { return "apostrophe".clone() }
+    if n == "grave" || n == "backtick" { return "grave".clone() }
+    if n == "leftbracket" || n == "bracketleft" { return "bracketleft".clone() }
+    if n == "rightbracket" || n == "bracketright" { return "bracketright".clone() }
+    if n == "primary" || n == "ctrl" || n == "control" { return "ctrl".clone() }
+    if n == "shift" { return "shift".clone() }
+    if n == "alt" || n == "option" { return "alt".clone() }
+    if n == "meta" || n == "cmd" || n == "command" || n == "super" || n == "win" { return "super".clone() }
+    // Single characters and F-keys pass through.
+    n.clone()
+}
+
+fn xdotool_combo(combo: str) -> str {
+    let out: str = ""
+    let parts: Vec<str> = combo.split("+")
+    for i in 0..parts.len() {
+        let raw: str = parts.get_cloned(i) ?? ""
+        let part: str = xdotool_keysym(raw)
+        if part.is_empty() { continue }
+        if !out.is_empty() { out.push("+") }
+        out.push(part)
+    }
+    out
+}
+
+fn xdotool_run(argv: Vec<str>) needs { std.sys.Process } fails { ToolError } {
+    run_cmd_ok(argv, 8_000_000_000u64)?
+}
+
+fn xdotool_execute(view: Region, px: Action) needs { std.sys.Process, std.sys.Clock } fails { ToolError } {
+    match px {
+        .Move { x, y } => xdotool_run(["xdotool", "mousemove", "${x.round().to_i64()}", "${y.round().to_i64()}"])?,
+        .Click { x, y, button, count } => {
+            let times: u64 = std.num.clamp(count, 1u64, 3u64)
+            xdotool_run(["xdotool", "mousemove", "${x.round().to_i64()}", "${y.round().to_i64()}"])?
+            xdotool_run(["xdotool", "click", "--repeat", "${times}", "--delay", "40", xdotool_button(button)])?
+        },
+        .Drag { x, y, x2, y2, button, duration_ms } => {
+            xdotool_run(["xdotool", "mousemove", "${x.round().to_i64()}", "${y.round().to_i64()}"])?
+            xdotool_run(["xdotool", "mousedown", xdotool_button(button)])?
+            std.time.sleep(std.time.millis(std.num.min(duration_ms, 3000u64).to_i64()))
+            xdotool_run(["xdotool", "mousemove", "${x2.round().to_i64()}", "${y2.round().to_i64()}"])?
+            std.time.sleep(std.time.millis(60))
+            xdotool_run(["xdotool", "mouseup", xdotool_button(button)])?
+        },
+        .Scroll { x, y, dx, dy } => {
+            if x is .Some(xv) && y is .Some(yv) {
+                xdotool_run(["xdotool", "mousemove", "${xv.round().to_i64()}", "${yv.round().to_i64()}"])?
+            }
+            let dy_n: u64 = std.num.clamp(dy.abs().round().to_u64(), 0u64, 30u64)
+            let dx_n: u64 = std.num.clamp(dx.abs().round().to_u64(), 0u64, 30u64)
+            if dy_n > 0 {
+                let btn: str = if dy >= 0.0 { "5".clone() } else { "4".clone() }
+                xdotool_run(["xdotool", "click", "--repeat", "${dy_n}", "--delay", "20", btn])?
+            }
+            if dx_n > 0 {
+                let btn: str = if dx >= 0.0 { "7".clone() } else { "6".clone() }
+                xdotool_run(["xdotool", "click", "--repeat", "${dx_n}", "--delay", "20", btn])?
+            }
+        },
+        .TypeText { text } => {
+            let argv: Vec<str> = ["xdotool", "type", "--delay", "12", "--"]
+            argv.push(text.clone())
+            xdotool_run(argv)?
+            std.time.sleep(std.time.millis(40))
+        },
+        .Key { combo } => {
+            xdotool_run(["xdotool", "key", "--delay", "20", xdotool_combo(combo)])?
+            std.time.sleep(std.time.millis(40))
+        },
+        .Wait { ms } => std.time.sleep(std.time.millis(std.num.min(ms, 3000u64).to_i64())),
+        _ => (),
+    }
+}
+
+fn wtype_keysym(name: str) -> Option<str> {
+    let n: str = std.text.lower(name.trim())
+    if n == "enter" || n == "return" { return .Some("Return".clone()) }
+    if n == "tab" { return .Some("Tab".clone()) }
+    if n == "space" { return .Some("space".clone()) }
+    if n == "esc" || n == "escape" { return .Some("Escape".clone()) }
+    if n == "backspace" { return .Some("BackSpace".clone()) }
+    if n == "delete" || n == "del" { return .Some("Delete".clone()) }
+    if n == "insert" || n == "ins" { return .Some("Insert".clone()) }
+    if n == "home" { return .Some("Home".clone()) }
+    if n == "end" { return .Some("End".clone()) }
+    if n == "pageup" || n == "pgup" { return .Some("Page_Up".clone()) }
+    if n == "pagedown" || n == "pgdn" { return .Some("Page_Down".clone()) }
+    if n == "up" { return .Some("Up".clone()) }
+    if n == "down" { return .Some("Down".clone()) }
+    if n == "left" { return .Some("Left".clone()) }
+    if n == "right" { return .Some("Right".clone()) }
+    if n == "f1" { return .Some("F1".clone()) }
+    if n == "f2" { return .Some("F2".clone()) }
+    if n == "f3" { return .Some("F3".clone()) }
+    if n == "f4" { return .Some("F4".clone()) }
+    if n == "f5" { return .Some("F5".clone()) }
+    if n == "f6" { return .Some("F6".clone()) }
+    if n == "f7" { return .Some("F7".clone()) }
+    if n == "f8" { return .Some("F8".clone()) }
+    if n == "f9" { return .Some("F9".clone()) }
+    if n == "f10" { return .Some("F10".clone()) }
+    if n == "f11" { return .Some("F11".clone()) }
+    if n == "f12" { return .Some("F12".clone()) }
+    if n == "primary" || n == "ctrl" || n == "control" { return .Some("ctrl".clone()) }
+    if n == "shift" { return .Some("shift".clone()) }
+    if n == "alt" || n == "option" { return .Some("alt".clone()) }
+    if n == "meta" || n == "cmd" || n == "command" || n == "super" || n == "win" { return .Some("logo".clone()) }
+    if name.len() == 1 { return .Some(name.clone()) }
+    .None
+}
+
+fn wtype_key(combo: str) needs { std.sys.Process } fails { ToolError } {
+    let parts: Vec<str> = combo.split("+")
+    let mods: Vec<str> = []
+    let key: str = ""
+    for i in 0..parts.len() {
+        let raw: str = parts.get_cloned(i) ?? ""
+        let part: str = raw.trim().clone()
+        if part.is_empty() { continue }
+        let low: str = std.text.lower(part)
+        if low == "primary" || low == "ctrl" || low == "control" || low == "shift" || low == "alt" || low == "option" || low == "meta" || low == "cmd" || low == "command" || low == "super" || low == "win" {
+            if wtype_keysym(low) is .Some(m) { mods.push(m) }
+        } else if wtype_keysym(part) is .Some(k) {
+            key = k
+        } else {
+            fail tool_error("unsupported wtype key: ${part}")
+        }
+    }
+    if key.is_empty() { fail tool_error("wtype key combo has no key: ${combo}") }
+    let argv: Vec<str> = ["wtype"]
+    for i in 0..mods.len() {
+        argv.push("-M")
+        if mods.get_cloned(i) is .Some(m) { argv.push(m) }
+    }
+    argv.push(key.clone())
+    let j: u64 = 0
+    while j < mods.len() {
+        let idx: u64 = mods.len() - 1 - j
+        argv.push("-m")
+        if mods.get_cloned(idx) is .Some(m) { argv.push(m) }
+        j += 1
+    }
+    run_cmd_ok(argv, 8_000_000_000u64)?
+}
+
+fn wtype_type(text: str) needs { std.sys.Process } fails { ToolError } {
+    for i in 0..text.len() { if text.byte(i) == 0u8 { fail tool_error("text contains NUL") } }
+    let argv: Vec<str> = ["wtype", "--"]
+    argv.push(text.clone())
+    run_cmd_ok(argv, 15_000_000_000u64)?
+}
+
+fn wtype_execute(px: Action) needs { std.sys.Process, std.sys.Clock } fails { ToolError } {
+    match px {
+        .TypeText { text } => wtype_type(text)?,
+        .Key { combo } => wtype_key(combo)?,
+        .Wait { ms } => std.time.sleep(std.time.millis(std.num.min(ms, 3000u64).to_i64())),
+        _ => fail tool_error("wtype supports typing and key actions only; install ydotool or a udev uinput rule for pointer control"),
+    }
+}
+
+pub fn linux_execute(name: str, info: PlatformInfo, view: Region, action: Action) -> () needs { std.sys.Process, std.sys.Clock, LinuxInput } fails { ToolError } {
+    // Wait and overlay-only actions never touch input devices.
+    if action is .Wait {
+        match action { .Wait { ms } => std.time.sleep(std.time.millis(std.num.min(ms, 3000u64).to_i64())), _ => () }
+        return ()
+    }
+    let is_pointer_or_key: bool = match action {
+        .Move { .. } => true,
+        .Click { .. } => true,
+        .Drag { .. } => true,
+        .Scroll { .. } => true,
+        .TypeText { .. } => true,
+        .Key { .. } => true,
+        _ => false,
+    }
+    if !is_pointer_or_key { return () }
+    if name == "xdotool" {
+        let px: Action = action_to_pixels(action, view)
+        xdotool_execute(view, px)?
+        return ()
+    }
+    if name == "uinput" {
+        let px: Action = action_to_pixels(action, view)
+        uinput_execute(view, px)?
+        return ()
+    }
+    if name == "wtype" {
+        let px: Action = action_to_pixels(action, view)
+        wtype_execute(px)?
+        return ()
+    }
+    if name == "ydotool" {
+        let px: Action = action_to_pixels(action, view)
+        ydotool_execute(view, px)?
+        return ()
+    }
+    if name == "portal" {
+        let px: Action = action_to_pixels(action, view)
+        portal_execute(view, px)?
+        return ()
+    }
+    if name == "fake" { return () }
+    fail tool_error("Linux input backend '${name}' is not supported")
+}
+
+// ydotool fallback: 0.1.8 CLI syntax (Ubuntu 24.04). Requires ydotoold.
+fn ydotool_execute(view: Region, px: Action) needs { std.sys.Process, std.sys.Clock } fails { ToolError } {
+    match px {
+        .Move { x, y } => run_cmd_ok(["ydotool", "mousemove", "${x.round().to_i64()}", "${y.round().to_i64()}"], 5_000_000_000u64)?,
+        .Click { x, y, button, count } => {
+            run_cmd_ok(["ydotool", "mousemove", "${x.round().to_i64()}", "${y.round().to_i64()}"], 5_000_000_000u64)?
+            let btns: Vec<str> = if button == .Right { ["2"] } else if button == .Middle { ["3"] } else { ["1"] }
+            let bname: str = btns.get_cloned(0) ?? "1"
+            let times: u64 = std.num.clamp(count, 1u64, 3u64)
+            for i in 0..times {
+                run_cmd_ok(["ydotool", "click", bname.clone()], 5_000_000_000u64)?
+                std.time.sleep(std.time.millis(45))
+            }
+        },
+        .Drag { x, y, x2, y2, button, duration_ms } => {
+            let bname: str = if button == .Right { "2".clone() } else if button == .Middle { "3".clone() } else { "1".clone() }
+            run_cmd_ok(["ydotool", "mousemove", "${x.round().to_i64()}", "${y.round().to_i64()}"], 5_000_000_000u64)?
+            run_cmd_ok(["ydotool", "mousedown", bname.clone()], 5_000_000_000u64)?
+            std.time.sleep(std.time.millis(std.num.min(duration_ms, 3000u64).to_i64()))
+            run_cmd_ok(["ydotool", "mousemove", "${x2.round().to_i64()}", "${y2.round().to_i64()}"], 5_000_000_000u64)?
+            run_cmd_ok(["ydotool", "mouseup", bname], 5_000_000_000u64)?
+        },
+        .Scroll { x, y, dx, dy } => {
+            if x is .Some(xv) && y is .Some(yv) {
+                run_cmd_ok(["ydotool", "mousemove", "${xv.round().to_i64()}", "${yv.round().to_i64()}"], 5_000_000_000u64)?
+            }
+            let dy_n: u64 = std.num.clamp(dy.abs().round().to_u64(), 0u64, 30u64)
+            let dx_n: u64 = std.num.clamp(dx.abs().round().to_u64(), 0u64, 30u64)
+            let wbtn: str = if dy >= 0.0 { "5".clone() } else { "4".clone() }
+            let hbtn: str = if dx >= 0.0 { "7".clone() } else { "6".clone() }
+            for i in 0..dy_n { run_cmd_ok(["ydotool", "click", wbtn.clone()], 5_000_000_000u64)? }
+            for i in 0..dx_n { run_cmd_ok(["ydotool", "click", hbtn.clone()], 5_000_000_000u64)? }
+        },
+        .TypeText { text } => run_cmd_ok(["ydotool", "type", "--", text.clone()], 15_000_000_000u64)?,
+        .Key { combo } => {
+            let combined: str = ""
+            let parts: Vec<str> = combo.split("+")
+            for i in 0..parts.len() {
+                if parts.get_cloned(i) is .Some(p) {
+                    if !combined.is_empty() { combined.push("+") }
+                    combined.push(xdotool_keysym(p))
+                }
+            }
+            run_cmd_ok(["ydotool", "key", combined], 8_000_000_000u64)?
+        },
+        .Wait { ms } => std.time.sleep(std.time.millis(std.num.min(ms, 3000u64).to_i64())),
+        _ => (),
+    }
+}
+
+// xdg-desktop-portal RemoteDesktop helper (Python). Filled in helpers/portal_bridge.py.
+fn portal_execute(view: Region, px: Action) fails { ToolError } {
+    fail tool_error("portal input helper not available yet; install ydotool + a udev uinput rule, or use X11")
+}
+
+fn overlay_helper_path() -> str needs { std.sys.Env } {
+    helper_path("BLOOD_DRIVE_OVERLAY_HELPER", "helpers/bd-overlay")
+}
+
+fn kill_overlays() -> bool needs { std.sys.Process } {
+    try { run_cmd_ok(["pkill", "-x", "bd-overlay"], 3_000_000_000u64)?; true } catch { ToolError { .. } => false }
+}
+
+fn clean_label(label: str) -> str {
+    let out: str = std.text.replace(std.text.replace(std.text.replace(label.clone(), "\n", " "), "\r", " "), "\t", " ")
+    if out.len() > 120 { out[0..out.floor_char_boundary(120)].clone() } else { out }
+}
+
+fn overlay_command(a: Action) -> Option<str> {
+    match a {
+        .Mark { x, y, label, color } => .Some("mark ${x.round().to_i64()} ${y.round().to_i64()} ${color} ${clean_label(label)}\n"),
+        .Arrow { x, y, x2, y2 } => .Some("arrow ${x.round().to_i64()} ${y.round().to_i64()} ${x2.round().to_i64()} ${y2.round().to_i64()} blue\n"),
+        .Draw { points, color } => {
+            let line: str = "draw ${color}"
+            for p in points { line.push(" ${p.0.round().to_i64()} ${p.1.round().to_i64()}") }
+            line.push("\n")
+            .Some(line)
+        },
+        .Clear => .Some("clear\n"),
+        _ => .None,
+    }
+}
+
+pub fn linux_annotate(name: str, view: Region, actions: Vec<Action>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
+    let helper: str = overlay_helper_path()
+    if !try { std.sys.Fs.exists(helper)? } catch { std.sys.IoError { .. } => false } {
+        fail tool_error("overlay helper not found at ${helper} (build it with helpers/build-overlay.sh or set BLOOD_DRIVE_OVERLAY_HELPER)")
+    }
+    let cmds: str = ""
+    let had_clear: bool = false
+    for i in 0..actions.len() {
+        let a: Action = actions.get_cloned(i) ?? Action.Clear
+        if a is .Clear { had_clear = true }
+        if overlay_command(a) is .Some(line) { cmds.push(line) }
+    }
+    if had_clear { let _ = kill_overlays() }
+    let has_draw: bool = cmds.contains("mark ") || cmds.contains("arrow ") || cmds.contains("draw ")
+    if !has_draw { return () }
+    let cmd_file: str = "/tmp/blood-drive-overlay-${std.sys.Clock.now()}.txt"
+    let _ = try { std.sys.write_text(cmd_file, cmds)? } catch { std.sys.IoError { .. } => fail tool_error("could not write overlay command file") }
+    let linger: str = std.sys.Env.var("BLOOD_DRIVE_OVERLAY_LINGER_MS") ?? "4000"
+    // Detach the helper through sh so it outlives this short-lived action call.
+    let shell: str = "\"$0\" --linger-ms \"$1\" --file \"$2\" >/dev/null 2>&1 &"
+    let _ = run_cmd_ok(["sh", "-c", shell, helper, linger, cmd_file], 3_000_000_000u64)?
+    ()
+}
+
+pub fn linux_overlay_clear(info: PlatformInfo) needs { std.sys.Process } {
+    let _ = kill_overlays()
+    ()
+}

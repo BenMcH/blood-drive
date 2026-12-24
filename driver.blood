@@ -1,0 +1,167 @@
+namespace blood_drive
+
+pub struct Observation {
+    pub png: Vec<u8>,
+    pub width: u64,
+    pub height: u64,
+    pub view: Region,
+    pub backend: str,
+}
+
+pub struct Driver {
+    pub info: PlatformInfo,
+    pub screen_region: Option<Region>,
+    pub has_view: bool,
+    pub view: Region,
+    pub allow_live: bool,
+    pub guide_only: bool,
+    pub dry_run: bool,
+    pub stopped: bool,
+    pub capture_override: str,
+    pub input_override: str,
+    pub overlay_override: str,
+    pub provider_line: str,
+}
+
+pub fn full_region(width: f64, height: f64) -> Region {
+    Region { x: 0.0, y: 0.0, width, height }
+}
+
+pub fn driver_new(allow_live: bool, guide_only: bool, dry_run: bool, screen_region: Option<Region>, capture_override: str, input_override: str, overlay_override: str, provider_line: str) -> Driver needs { std.sys.Env, std.sys.Fs } {
+    let info: PlatformInfo = detect_platform(capture_override.clone(), input_override.clone(), overlay_override.clone())
+    Driver {
+        info,
+        screen_region,
+        has_view: false,
+        view: full_region(0.0, 0.0),
+        allow_live,
+        guide_only,
+        dry_run,
+        stopped: false,
+        capture_override: capture_override.clone(),
+        input_override: input_override.clone(),
+        overlay_override: overlay_override.clone(),
+        provider_line: provider_line.clone(),
+    }
+}
+
+pub fn Driver.observe(mut d: Driver) -> Observation needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
+    let cap: CaptureResult = backend_capture(d.info, d.screen_region, d.capture_override)?
+    let view: Region = if d.screen_region is .Some(r) {
+        r
+    } else {
+        full_region(cap.width.to_f64(), cap.height.to_f64())
+    }
+    d.view = view
+    d.has_view = true
+    Observation {
+        png: cap.png,
+        width: cap.width,
+        height: cap.height,
+        view,
+        backend: cap.backend,
+    }
+}
+
+pub fn Driver.ensure_view(mut d: Driver) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
+    if !d.has_view {
+        let _obs: Observation = d.observe()?
+    }
+    ()
+}
+
+pub fn Driver.apply(mut d: Driver, action: Action) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, LinuxInput } fails { ToolError } {
+    d.ensure_view()?
+    backend_execute(d.info, d.view, action)?
+}
+
+pub fn Driver.annotate(mut d: Driver, shapes: Vec<Action>) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
+    d.ensure_view()?
+    backend_annotate(d.info, d.view, shapes)?
+}
+
+pub fn Driver.stop(mut d: Driver, clear_overlay: bool) -> () needs { std.sys.Process } fails { ToolError } {
+    d.stopped = true
+    if clear_overlay {
+        backend_stop_overlay(d.info)?
+    }
+    ()
+}
+
+pub fn write_view(mut w: std.json.Writer, v: Region) {
+    w.begin_object()
+    w.field_f64("x", v.x)
+    w.field_f64("y", v.y)
+    w.field_f64("width", v.width)
+    w.field_f64("height", v.height)
+    w.end_object()
+}
+
+pub fn Driver.status_json(d: Driver) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("version", VERSION)
+    w.field_str("platform", d.info.kind_name())
+    w.field_str("session", d.info.session_name())
+    w.field_str("desktop", d.info.desktop)
+    w.field_str("capture_backend", d.info.capture_backend)
+    w.field_str("input_backend", d.info.input_backend)
+    w.field_str("overlay_backend", d.info.overlay_backend)
+    w.field_bool("has_dbus", d.info.has_dbus)
+    w.field_bool("has_uinput", d.info.has_uinput)
+    w.field_bool("allow_live", d.allow_live)
+    w.field_bool("guide_only", d.guide_only)
+    w.field_bool("dry_run_default", d.dry_run)
+    w.field_bool("has_view", d.has_view)
+    w.field_str("provider", d.provider_line)
+    if d.has_view {
+        w.key("view")
+        write_view(mut w, d.view)
+    }
+    w.field_array("tools") { mut w =>
+        for i in 0..d.info.tools.len() {
+            if d.info.tools.get_cloned(i) is .Some(t) { w.str(t) }
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn status_redacted_provider(cfg: Config) -> str {
+    "${cfg.provider.name}:${cfg.provider.model} @ ${mask_base_url(cfg.provider.base_url)} [${cfg.provider.style.name()}] key=${redact_secret(cfg.provider.api_key)}"
+}
+
+/// Deterministic in-memory backend for tests and smoke runs.
+priv fn fake_platform_info() -> PlatformInfo {
+    PlatformInfo {
+        kind: .Fake,
+        session_kind: .Fake,
+        desktop: "fake",
+        tools: [],
+        wayland_display: "",
+        x11_display: "",
+        has_dbus: false,
+        has_uinput: false,
+        capture_backend: "fake",
+        input_backend: "fake",
+        overlay_backend: "fake",
+        notes: [],
+    }
+}
+
+priv fn driver_new_fake(allow_live: bool, guide_only: bool, dry_run: bool, screen_region: Option<Region>) -> Driver {
+    Driver {
+        info: fake_platform_info(),
+        screen_region,
+        has_view: false,
+        view: full_region(0.0, 0.0),
+        allow_live,
+        guide_only,
+        dry_run,
+        stopped: false,
+        capture_override: "",
+        input_override: "",
+        overlay_override: "",
+        provider_line: "not configured",
+    }
+}

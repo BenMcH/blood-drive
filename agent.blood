@@ -1,0 +1,283 @@
+namespace blood_drive
+
+fn aout(s: str) -> () needs { std.sys.Stdio } {
+    let ok: bool = try { std.sys.Stdio.write_out_or_broken_pipe(s)? } catch { std.sys.IoError { .. } => false }
+    let _ = ok
+}
+
+fn aoutln(s: str) -> () needs { std.sys.Stdio } {
+    aout("${s}\n")
+}
+
+fn aerrln(s: str) -> () needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+fn agent_usage() -> str {
+    "usage: blood-drive agent <goal> [options]\n\n  --provider NAME     openai|openai-chat|opencode|opencode-go|openrouter|deepseek|\n                      anthropic|gemini|ollama|lmstudio|custom\n  --model ID          model id (or BLOOD_DRIVE_MODEL)\n  --base-url URL      override provider base URL\n  --protocol STYLE    responses|chat|anthropic\n  --max-steps N       default 12\n  --approval MODE     ask|smart|auto (default smart)\n  --dry-run           plan only; never inject input\n  --once              execute at most one planning step\n  --guide-only        draw annotations only; never inject input\n\nEnvironment / .env: OPENAI_API_KEY, OPENCODE_API_KEY, OPENROUTER_API_KEY,\nDEEPSEEK_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, BLOOD_DRIVE_PROVIDER,\nBLOOD_DRIVE_MODEL, BLOOD_DRIVE_BASE_URL, BLOOD_DRIVE_API_KEY, BLOOD_DRIVE_APPROVAL\n"
+}
+
+fn parse_u64_strict(text: str) -> Option<u64> {
+    try { Option.Some(std.num.parse_u64(text.trim())?) } catch { std.Malformed { .. } => Option.None, std.Overflow { .. } => Option.None }
+}
+
+fn action_needs_approval(a: Action) -> bool {
+    match a {
+        .Click { .. } => true,
+        .Drag { .. } => true,
+        .TypeText { .. } => true,
+        .Key { .. } => true,
+        .Move { .. } => false,
+        .Scroll { .. } => false,
+        .Wait { .. } => false,
+        .Mark { .. } => false,
+        .Arrow { .. } => false,
+        .Draw { .. } => false,
+        .Clear => false,
+        .Done { .. } => false,
+        .Ask { .. } => false,
+    }
+}
+
+fn validate_plan(actions: Vec<Action>, max_actions: u64) -> Option<str> {
+    if actions.len() == 0 { return .Some("plan has no actions") }
+    if actions.len() > max_actions { return .Some("plan has ${actions.len()} actions, more than allowed (${max_actions})") }
+    for i in 0..actions.len() {
+        let a: Action = actions.get_cloned(i) ?? Action.Wait { ms: 0 }
+        match a {
+            .Ask { .. } => if actions.len() > 1 { return .Some("ask must be the only action") },
+            .Done { .. } => if i + 1 != actions.len() { return .Some("done must be the last action") },
+            _ => (),
+        }
+    }
+    .None
+}
+
+fn plan_done_text(actions: Vec<Action>) -> Option<str> {
+    for i in 0..actions.len() {
+        let a: Action = actions.get_cloned(i) ?? Action.Wait { ms: 0 }
+        match a {
+            .Done { text } => return .Some(text),
+            _ => (),
+        }
+    }
+    .None
+}
+
+fn plan_ask_text(actions: Vec<Action>) -> Option<str> {
+    for i in 0..actions.len() {
+        let a: Action = actions.get_cloned(i) ?? Action.Wait { ms: 0 }
+        match a {
+            .Ask { text } => return .Some(text),
+            _ => (),
+        }
+    }
+    .None
+}
+
+fn ask_user(mut r: std.io.StdinLineReader, desc: str) -> bool needs { std.sys.Stdio } {
+    aout("  approve ${desc}? [y/N] ")
+    let answer: Option<str> = try { r.next_line()? } catch { std.sys.IoError { .. } => Option.None, std.Malformed { .. } => Option.None, std.io.TooLong { .. } => Option.None }
+    if answer is .Some(line) {
+        let t: str = std.text.lower(line.trim())
+        t == "y" || t == "yes"
+    } else {
+        false
+    }
+}
+
+fn history_push(mut history: Vec<str>, line: str) {
+    history.push(line.clone())
+}
+
+pub fn agent_cli(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, http.Client, LinuxInput } {
+    let provider_arg: str = ""
+    let model_arg: str = ""
+    let base_arg: str = ""
+    let style_arg: str = ""
+    let approval_arg: str = ""
+    let max_steps_opt: Option<u64> = .None
+    let dry_run_flag: bool = false
+    let once: bool = false
+    let guide_flag: bool = false
+    let goal_parts: Vec<str> = []
+    let i: u64 = start
+    while i < args.len() {
+        let a: str = args.get_cloned(i) ?? ""
+        if a == "--help" || a == "-h" {
+            aout(agent_usage())
+            return 0
+        } else if a == "--provider" || a == "--model" || a == "--base-url" || a == "--protocol" || a == "--approval" || a == "--max-steps" {
+            if i + 1 >= args.len() { aerrln("missing value for ${a}"); return 2 }
+            i += 1
+            let v: str = args.get_cloned(i) ?? ""
+            if a == "--provider" { provider_arg = v }
+            else if a == "--model" { model_arg = v }
+            else if a == "--base-url" { base_arg = v }
+            else if a == "--protocol" { style_arg = v }
+            else if a == "--approval" { approval_arg = v }
+            else if a == "--max-steps" {
+                if parse_u64_strict(v) is .Some(n) { max_steps_opt = .Some(n) } else { aerrln("invalid --max-steps: ${v}"); return 2 }
+            }
+        } else if a == "--dry-run" {
+            dry_run_flag = true
+        } else if a == "--once" {
+            once = true
+        } else if a == "--guide-only" {
+            guide_flag = true
+        } else if a.starts_with("--") {
+            aerrln("unknown option: ${a}")
+            aout(agent_usage())
+            return 2
+        } else {
+            goal_parts.push(a)
+        }
+        i += 1
+    }
+    if goal_parts.is_empty() {
+        aerrln("agent needs a goal")
+        aout(agent_usage())
+        return 2
+    }
+    let goal: str = std.text.join(goal_parts, " ")
+    let cfg: Config = try { load_config(provider_arg, model_arg, base_arg, style_arg)? } catch { BadInput { message } => { aerrln("config error: ${message}"); return 2 } }
+    if !approval_arg.trim().is_empty() {
+        let p: Option<Approval> = parse_approval(approval_arg)
+        if p is .Some(v) { cfg.approval = v } else { aerrln("invalid --approval: ${approval_arg} (want ask|smart|auto)"); return 2 }
+    }
+    if dry_run_flag { cfg.dry_run = true }
+    if guide_flag { cfg.guide_only = true }
+    if max_steps_opt is .Some(n) {
+        if n < 1 || n > 100 { aerrln("--max-steps must be 1..100"); return 2 }
+        cfg.max_steps = n
+    }
+    if cfg.max_steps < 1 || cfg.max_steps > 100 { aerrln("BLOOD_DRIVE_MAX_STEPS must be 1..100"); return 2 }
+    if cfg.max_actions_per_step < 1 || cfg.max_actions_per_step > 8 { cfg.max_actions_per_step = 8 }
+    if !cfg.dry_run && !cfg.guide_only {
+        // Header before any provider call; key is redacted to length only.
+    }
+    let provider_line: str = status_redacted_provider(cfg)
+    let d: Driver = driver_new(false, cfg.guide_only, cfg.dry_run, cfg.screen_region, cfg.capture_override.clone(), cfg.input_override.clone(), cfg.overlay_override.clone(), provider_line)
+    aoutln("blood-drive agent | ${cfg.provider.name}:${cfg.provider.model} @ ${mask_base_url(cfg.provider.base_url)} | ${cfg.provider.style.name()} | approval=${cfg.approval.name()} | dry_run=${cfg.dry_run} | guide_only=${cfg.guide_only}")
+    aoutln("platform: ${d.info.kind_name()}/${d.info.session_name()} capture=${d.info.capture_backend} input=${d.info.input_backend} overlay=${d.info.overlay_backend} | goal: ${goal}")
+    let reader: std.io.StdinLineReader = std.io.StdinLineReader.new(std.io.Options.default())
+    let history: Vec<str> = []
+    let last_result: str = ""
+    let step: u64 = 1
+    let overlay_warned: bool = false
+    while step <= cfg.max_steps {
+        let obs: Observation = try { d.observe()? } catch { ToolError { message } => { aerrln("capture failed: ${message}"); return 1 } }
+        let ctx: str = build_context(goal, step, cfg, obs.view, history, last_result)
+        aoutln("[step ${step}] ${cfg.provider.model} looking at ${obs.width}x${obs.height} (${obs.backend})")
+        let reply: ProviderReply = try { request_plan(cfg.provider, ctx, obs.png.clone(), cfg.request_timeout_ms)? } catch { ProviderError { message } => { aerrln("provider error: ${message}"); return 1 } }
+        aoutln("[step ${step}] plan: ${describe_actions(reply.actions)}")
+        if !reply.summary.is_empty() { aoutln("  summary: ${reply.summary}") }
+        if reply.usage_in > 0 || reply.usage_out > 0 { aoutln("  tokens: in=${reply.usage_in} out=${reply.usage_out}") }
+        if validate_plan(reply.actions, cfg.max_actions_per_step) is .Some(problem) {
+            aerrln("  invalid plan: ${problem}")
+            history_push(mut history, "step ${step}: model plan rejected (${problem})")
+            last_result = "invalid plan: ${problem}"
+            if cfg.dry_run || cfg.guide_only || once { return 1 }
+            step += 1
+            continue
+        }
+        let done_text: Option<str> = plan_done_text(reply.actions)
+        let ask_text: Option<str> = plan_ask_text(reply.actions)
+        let executed_input: bool = false
+        let stop_requested: bool = false
+        let exit_code: u8 = 0
+        for ai in 0..reply.actions.len() {
+            let a: Action = reply.actions.get_cloned(ai) ?? Action.Wait { ms: 0 }
+            let desc: str = describe_action(a.clone())
+            match a {
+                .Done { .. } => (),
+                .Ask { .. } => (),
+                .Wait { ms } => {
+                    let wait_ms: u64 = std.num.min(ms, 3000u64)
+                    std.time.sleep(std.time.millis(wait_ms.to_i64()))
+                    history_push(mut history, "step ${step}: wait(${wait_ms}ms) -> ok")
+                    last_result = "waited ${wait_ms}ms"
+                },
+                .Mark { .. } | .Arrow { .. } | .Draw { .. } | .Clear => {
+                    let failed: Option<str> = try { d.annotate([a.clone()])?; Option.None } catch { ToolError { message } => Option.Some(message) }
+                    if failed is .Some(message) {
+                        if !overlay_warned {
+                            aoutln("  annotation skipped: ${message}")
+                            overlay_warned = true
+                        }
+                        last_result = "annotation unavailable: ${message}"
+                    } else {
+                        last_result = "annotation drawn"
+                    }
+                    history_push(mut history, "step ${step}: ${desc} -> ${last_result}")
+                },
+                _ => {
+                    // Input action.
+                    if cfg.guide_only {
+                        aoutln("  guide-only: would ${desc}")
+                        history_push(mut history, "step ${step}: ${desc} -> skipped (guide-only)")
+                        last_result = "skipped (guide-only)"
+                        continue
+                    }
+                    if cfg.dry_run {
+                        aoutln("  dry-run: would ${desc}")
+                        history_push(mut history, "step ${step}: ${desc} -> dry-run")
+                        last_result = "dry-run"
+                        continue
+                    }
+                    let destructive: bool = match a {
+                        .Key { combo } => is_destructive_key(combo),
+                        _ => false,
+                    }
+                    if destructive {
+                        aerrln("  refused destructive shortcut: ${desc}")
+                        history_push(mut history, "step ${step}: ${desc} -> refused (destructive shortcut)")
+                        last_result = "refused destructive shortcut"
+                        continue
+                    }
+                    if action_needs_approval(a.clone()) && cfg.approval != .Auto {
+                        let approved: bool = ask_user(mut reader, desc.clone())
+                        if !approved {
+                            aerrln("  stopped: action not approved")
+                            history_push(mut history, "step ${step}: ${desc} -> not approved")
+                            last_result = "not approved by user"
+                            stop_requested = true
+                            exit_code = 1
+                            break
+                        }
+                    }
+                    let failed: Option<str> = try { d.apply(a.clone())?; Option.None } catch { ToolError { message } => Option.Some(message) }
+                    if failed is .Some(message) {
+                        aerrln("  action failed: ${message}")
+                        history_push(mut history, "step ${step}: ${desc} -> failed: ${message}")
+                        last_result = "failed: ${message}"
+                        break
+                    }
+                    aoutln("  ran ${desc}")
+                    history_push(mut history, "step ${step}: ${desc} -> executed")
+                    last_result = "executed"
+                    if is_input_action(a.clone()) { executed_input = true }
+                },
+            }
+        }
+        if stop_requested { return exit_code }
+        if ask_text is .Some(q) {
+            aoutln("question: ${q}")
+            return 0
+        }
+        if done_text is .Some(t) {
+            aoutln("done: ${t}")
+            return 0
+        }
+        if cfg.dry_run || cfg.guide_only || once {
+            if cfg.dry_run { aoutln("dry-run complete (no input was injected)") }
+            return 0
+        }
+        if executed_input && cfg.settle_ms > 0 {
+            std.time.sleep(std.time.millis(std.num.min(cfg.settle_ms, 5000u64).to_i64()))
+        }
+        step += 1
+    }
+    aoutln("stopped: reached max steps (${cfg.max_steps})")
+    1
+}

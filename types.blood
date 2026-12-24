@@ -1,0 +1,560 @@
+namespace blood_drive
+
+pub const VERSION: str = "0.1.0"
+
+/// A malformed request, action or provider reply.
+pub struct BadInput {
+    pub message: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Button {
+    Left,
+    Right,
+    Middle,
+}
+
+/// Screen geometry in pixels.
+@derive(Copy, Show)
+pub struct Screen {
+    pub width: f64,
+    pub height: f64,
+}
+
+/// One desktop action. Pointer coordinates are normalized to 0..1000 across the
+/// captured screen, so a plan does not depend on display resolution.
+pub enum Action {
+    Move { x: f64, y: f64 },
+    Click { x: f64, y: f64, button: Button, count: u64 },
+    Drag { x: f64, y: f64, x2: f64, y2: f64, button: Button, duration_ms: u64 },
+    Scroll { x: Option<f64>, y: Option<f64>, dx: f64, dy: f64 },
+    TypeText { text: str },
+    Key { combo: str },
+    Wait { ms: u64 },
+    Mark { x: f64, y: f64, label: str, color: str },
+    Arrow { x: f64, y: f64, x2: f64, y2: f64 },
+    Draw { points: Vec<(f64, f64)>, color: str },
+    Clear,
+    Done { text: str },
+    Ask { text: str },
+}
+
+/// An overlay shape independent of desktop input.
+pub enum OverlayShape {
+    Mark { x: f64, y: f64, label: str, color: str },
+    Arrow { x: f64, y: f64, x2: f64, y2: f64 },
+}
+
+pub fn Screen.zero() -> Screen {
+    Screen { width: 0.0, height: 0.0 }
+}
+
+pub fn Screen.is_valid(s: Screen) -> bool {
+    s.width > 0.0 && s.height > 0.0
+}
+
+/// Convert a normalized 0..1000 coordinate to a pixel coordinate.
+pub fn norm_to_px(norm: f64, extent: f64) -> f64 {
+    let clamped: f64 = std.num.clamp(norm, 0.0, 1000.0)
+    if extent <= 1.0 { 0.0 } else { (clamped / 1000.0 * (extent - 1.0)).round() }
+}
+
+/// Convert a pixel coordinate to normalized 0..1000.
+pub fn px_to_norm(px: f64, extent: f64) -> f64 {
+    if extent <= 1.0 { 0.0 } else { std.num.clamp(px / (extent - 1.0) * 1000.0, 0.0, 1000.0) }
+}
+
+pub fn parse_button(text: str) -> Button {
+    if text == "right" || text == "Right" { Button.Right } else if text == "middle" || text == "Middle" { Button.Middle } else { Button.Left }
+}
+
+pub fn Button.name(b: Button) -> str {
+    match b {
+        .Left => "left",
+        .Right => "right",
+        .Middle => "middle",
+    }
+}
+
+fn get_num(v: std.json.Value, key: str) -> Option<f64> {
+    if v.get_view(key) is .Some(f) {
+        if f.as_f64() is .Some(n) { return .Some(n) }
+        if f.as_i64() is .Some(i) { return .Some(i.to_f64()) }
+        if f.as_u64() is .Some(u) { return .Some(u.to_f64()) }
+    }
+    .None
+}
+
+fn get_str(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(f) { f.as_str() } else { .None }
+}
+
+fn get_bool(v: std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(f) { f.as_bool() } else { .None }
+}
+
+fn req_str(v: std.json.Value, key: str) -> str fails { BadInput } {
+    if get_str(v, key) is .Some(s) { s } else { fail BadInput { message: "missing string field: ${key}" } }
+}
+
+fn req_num(v: std.json.Value, key: str) -> f64 fails { BadInput } {
+    if get_num(v, key) is .Some(n) { n } else { fail BadInput { message: "missing numeric field: ${key}" } }
+}
+
+fn opt_num(v: std.json.Value, key: str, fallback: f64) -> f64 {
+    get_num(v, key) ?? fallback
+}
+
+fn opt_str(v: std.json.Value, key: str, fallback: str) -> str {
+    get_str(v, key) ?? fallback
+}
+
+fn opt_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    get_bool(v, key) ?? fallback
+}
+
+fn opt_count(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    if get_num(v, key) is .Some(n) && n >= 0.0 { n.to_u64() } else { fallback }
+}
+
+fn action_name(v: std.json.Value) -> Option<str> {
+    if get_str(v, "name") is .Some(s) { return .Some(s) }
+    get_str(v, "action")
+}
+
+fn key_combo(v: std.json.Value) -> str fails { BadInput } {
+    let base: str = req_str(v, "key")?
+    let out: str = base
+    if v.get_view("modifiers") is .Some(mv) {
+        if mv.is_array() {
+            for i in 0..mv.len() {
+                if mv.at_view(i) is .Some(item) {
+                    if item.as_str() is .Some(m) {
+                        out = "${m}+${out}"
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+
+fn parse_points(v: std.json.Value) -> Vec<(f64, f64)> fails { BadInput } {
+    if v.get_view("points") is .Some(pv) && pv.is_array() {
+        let pts: Vec<(f64, f64)> = []
+        for i in 0..pv.len() {
+            if pv.at_view(i) is .Some(point) {
+                if point.at_view(0) is .Some(xv) && point.at_view(1) is .Some(yv) {
+                    if xv.as_f64() is .Some(x) && yv.as_f64() is .Some(y) {
+                        pts.push((x, y))
+                    }
+                }
+            }
+        }
+        if pts.len() >= 2 { pts } else { fail BadInput { message: "draw needs at least 2 points" } }
+    } else {
+        fail BadInput { message: "draw action needs a points array" }
+    }
+}
+
+/// Parse one model/MCP action object.
+pub fn parse_action(v: std.json.Value) -> Action fails { BadInput } {
+    if !v.is_object() { fail BadInput { message: "action must be a JSON object" } }
+    let name: str = match action_name(v) {
+        .Some(s) => s,
+        .None => fail BadInput { message: "action is missing name" },
+    }
+    if name == "move" {
+        Action.Move { x: req_num(v, "x")?, y: req_num(v, "y")? }
+    } else if name == "click" {
+        Action.Click {
+            x: req_num(v, "x")?,
+            y: req_num(v, "y")?,
+            button: parse_button(opt_str(v, "button", "left")),
+            count: opt_count(v, "count", 1),
+        }
+    } else if name == "double_click" || name == "doubleClick" || name == "doubleclick" {
+        Action.Click {
+            x: req_num(v, "x")?,
+            y: req_num(v, "y")?,
+            button: parse_button(opt_str(v, "button", "left")),
+            count: 2,
+        }
+    } else if name == "right_click" || name == "rightClick" || name == "rightclick" {
+        Action.Click {
+            x: req_num(v, "x")?,
+            y: req_num(v, "y")?,
+            button: Button.Right,
+            count: 1,
+        }
+    } else if name == "drag" {
+        Action.Drag {
+            x: req_num(v, "x")?,
+            y: req_num(v, "y")?,
+            x2: req_num(v, "x2")?,
+            y2: req_num(v, "y2")?,
+            button: parse_button(opt_str(v, "button", "left")),
+            duration_ms: opt_count(v, "duration_ms", 350),
+        }
+    } else if name == "scroll" {
+        let dx: f64 = opt_num(v, "dx", 0.0)
+        let dy: f64 = opt_num(v, "dy", 0.0)
+        let x: Option<f64> = get_num(v, "x")
+        let y: Option<f64> = get_num(v, "y")
+        Action.Scroll { x, y, dx, dy }
+    } else if name == "type" || name == "type_text" || name == "typeText" {
+        Action.TypeText { text: req_str(v, "text")? }
+    } else if name == "key" || name == "press" || name == "hotkey" {
+        Action.Key { combo: key_combo(v)? }
+    } else if name == "wait" || name == "sleep" {
+        Action.Wait { ms: opt_count(v, "ms", 250) }
+    } else if name == "mark" || name == "circle" {
+        Action.Mark {
+            x: req_num(v, "x")?,
+            y: req_num(v, "y")?,
+            label: opt_str(v, "label", ""),
+            color: opt_str(v, "color", "blue"),
+        }
+    } else if name == "arrow" {
+        Action.Arrow {
+            x: req_num(v, "x")?,
+            y: req_num(v, "y")?,
+            x2: req_num(v, "x2")?,
+            y2: req_num(v, "y2")?,
+        }
+    } else if name == "draw" {
+        let pts: Vec<(f64, f64)> = parse_points(v)?
+        Action.Draw { points: pts, color: opt_str(v, "color", "blue") }
+    } else if name == "clear" {
+        Action.Clear
+    } else if name == "done" || name == "finish" {
+        Action.Done { text: opt_str(v, "text", "") }
+    } else if name == "ask" || name == "question" {
+        let question: str = if get_str(v, "text") is .Some(t) { t } else { opt_str(v, "question", "") }
+        Action.Ask { text: question }
+    } else {
+        fail BadInput { message: "unknown action: ${name}" }
+    }
+}
+
+/// Parse a JSON array of actions.
+pub fn parse_actions(v: std.json.Value) -> Vec<Action> fails { BadInput } {
+    if !v.is_array() { fail BadInput { message: "actions must be a JSON array" } }
+    let out: Vec<Action> = []
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(item) {
+            let owned: std.json.Value = item.to_owned()
+            out.push(parse_action(owned)?)
+        }
+    }
+    out
+}
+
+/// Parse the provider reply object: `{ "actions": [...], "say": "..." }`.
+pub fn parse_plan(v: std.json.Value) -> Vec<Action> fails { BadInput } {
+    if !v.is_object() { fail BadInput { message: "model reply must be a JSON object" } }
+    let out: Vec<Action> = []
+    if v.get_view("actions") is .Some(arr) {
+        let owned: std.json.Value = arr.to_owned()
+        let parsed: Vec<Action> = parse_actions(owned)?
+        for a in move parsed { out.push(a) }
+    } else if action_name(v) is .Some(_) {
+        out.push(parse_action(v)?)
+    }
+    if out.is_empty() {
+        if get_str(v, "say") is .Some(s) {
+            out.push(Action.Done { text: s })
+        } else if get_str(v, "done") is .Some(s) {
+            out.push(Action.Done { text: s })
+        } else {
+            fail BadInput { message: "model reply has no actions" }
+        }
+    }
+    out
+}
+
+pub fn is_input_action(a: Action) -> bool {
+    match a {
+        .Move { .. } => true,
+        .Click { .. } => true,
+        .Drag { .. } => true,
+        .Scroll { .. } => true,
+        .TypeText { .. } => true,
+        .Key { .. } => true,
+        .Wait { .. } => false,
+        .Mark { .. } => false,
+        .Arrow { .. } => false,
+        .Draw { .. } => false,
+        .Clear => false,
+        .Done { .. } => false,
+        .Ask { .. } => false,
+    }
+}
+
+pub fn is_destructive_key(combo: str) -> bool {
+    let lower: str = std.text.lower(combo)
+    lower.contains("delete") || lower.contains("ctrl+alt+del") || lower.contains("ctrl+alt+backspace") || lower.contains("super+q") || lower.contains("alt+f4")
+}
+
+fn short_text(text: str, limit: u64) -> str {
+    if text.len() <= limit { text.clone() } else {
+        let cut: u64 = text.floor_char_boundary(limit)
+        "${text[0..cut]}..."
+    }
+}
+
+/// A compact, log-safe description of an action.
+pub fn describe_action(a: Action) -> str {
+    match a {
+        .Move { x, y } => "move(${x.to_u64()},${y.to_u64()})",
+        .Click { x, y, button, count } => if count >= 2 { "double_click(${x.to_u64()},${y.to_u64()} ${button.name()})" } else { "click(${x.to_u64()},${y.to_u64()} ${button.name()})" },
+        .Drag { x, y, x2, y2, button, .. } => "drag(${x.to_u64()},${y.to_u64()} -> ${x2.to_u64()},${y2.to_u64()} ${button.name()})",
+        .Scroll { dx, dy, .. } => "scroll(${dx.to_u64()},${dy.to_u64()})",
+        .TypeText { text } => "type(\"${short_text(text, 60)}\")",
+        .Key { combo } => "key(${combo})",
+        .Wait { ms } => "wait(${ms}ms)",
+        .Mark { x, y, label, .. } => if label.is_empty() { "mark(${x.to_u64()},${y.to_u64()})" } else { "mark(${x.to_u64()},${y.to_u64()} \"${short_text(label, 30)}\")" },
+        .Arrow { x, y, x2, y2 } => "arrow(${x.to_u64()},${y.to_u64()} -> ${x2.to_u64()},${y2.to_u64()})",
+        .Draw { points, .. } => "draw(${points.len()} points)",
+        .Clear => "clear",
+        .Done { text } => if text.is_empty() { "done" } else { "done(\"${short_text(text, 80)}\")" },
+        .Ask { text } => "ask(\"${short_text(text, 80)}\")",
+    }
+}
+
+pub fn write_action(mut w: std.json.Writer, a: Action) {
+    match a {
+        .Move { x, y } => {
+            w.begin_object()
+            w.field_str("name", "move")
+            w.field_f64("x", x)
+            w.field_f64("y", y)
+            w.end_object()
+        },
+        .Click { x, y, button, count } => {
+            w.begin_object()
+            w.field_str("name", "click")
+            w.field_f64("x", x)
+            w.field_f64("y", y)
+            w.field_str("button", button.name())
+            w.field_u64("count", count)
+            w.end_object()
+        },
+        .Drag { x, y, x2, y2, button, duration_ms } => {
+            w.begin_object()
+            w.field_str("name", "drag")
+            w.field_f64("x", x)
+            w.field_f64("y", y)
+            w.field_f64("x2", x2)
+            w.field_f64("y2", y2)
+            w.field_str("button", button.name())
+            w.field_u64("duration_ms", duration_ms)
+            w.end_object()
+        },
+        .Scroll { dx, dy, .. } => {
+            w.begin_object()
+            w.field_str("name", "scroll")
+            w.field_f64("dx", dx)
+            w.field_f64("dy", dy)
+            w.end_object()
+        },
+        .TypeText { text } => {
+            w.begin_object()
+            w.field_str("name", "type")
+            w.field_str("text", text)
+            w.end_object()
+        },
+        .Key { combo } => {
+            w.begin_object()
+            w.field_str("name", "key")
+            w.field_str("key", combo)
+            w.end_object()
+        },
+        .Wait { ms } => {
+            w.begin_object()
+            w.field_str("name", "wait")
+            w.field_u64("ms", ms)
+            w.end_object()
+        },
+        .Mark { x, y, label, color } => {
+            w.begin_object()
+            w.field_str("name", "mark")
+            w.field_f64("x", x)
+            w.field_f64("y", y)
+            w.field_str("label", label)
+            w.field_str("color", color)
+            w.end_object()
+        },
+        .Arrow { x, y, x2, y2 } => {
+            w.begin_object()
+            w.field_str("name", "arrow")
+            w.field_f64("x", x)
+            w.field_f64("y", y)
+            w.field_f64("x2", x2)
+            w.field_f64("y2", y2)
+            w.end_object()
+        },
+        .Draw { points, color } => {
+            w.begin_object()
+            w.field_str("name", "draw")
+            w.begin_array()
+            for p in points {
+                w.begin_array()
+                w.f64(p.0)
+                w.f64(p.1)
+                w.end_array()
+            }
+            w.end_array()
+            w.field_str("color", color)
+            w.end_object()
+        },
+        .Clear => {
+            w.begin_object()
+            w.field_str("name", "clear")
+            w.end_object()
+        },
+        .Done { text } => {
+            w.begin_object()
+            w.field_str("name", "done")
+            w.field_str("text", text)
+            w.end_object()
+        },
+        .Ask { text } => {
+            w.begin_object()
+            w.field_str("name", "ask")
+            w.field_str("text", text)
+            w.end_object()
+        },
+    }
+}
+
+priv fn actions_to_json(actions: Vec<Action>) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    for i in 0..actions.len() {
+        let a: Action = actions.get_cloned(i) ?? Action.Wait { ms: 0 }
+        write_action(mut w, a)
+    }
+    w.end_array()
+    w.finish()
+}
+
+pub fn describe_actions(actions: Vec<Action>) -> str {
+    let out: str = ""
+    for i in 0..actions.len() {
+        let a: Action = actions.get_cloned(i) ?? Action.Wait { ms: 0 }
+        if i > 0 { out.push("; ") }
+        out.push(describe_action(a))
+    }
+    out
+}
+
+
+/// Convert a pixel-space action (MCP / CLI) to normalized 0..1000 coordinates
+/// relative to the captured view.
+pub fn action_from_pixels(a: Action, view: Region) -> Action {
+    match a {
+        .Move { x, y } => Action.Move { x: px_to_norm(x, view.width), y: px_to_norm(y, view.height) },
+        .Click { x, y, button, count } => Action.Click { x: px_to_norm(x, view.width), y: px_to_norm(y, view.height), button, count },
+        .Drag { x, y, x2, y2, button, duration_ms } => Action.Drag {
+            x: px_to_norm(x, view.width),
+            y: px_to_norm(y, view.height),
+            x2: px_to_norm(x2, view.width),
+            y2: px_to_norm(y2, view.height),
+            button,
+            duration_ms,
+        },
+        .Scroll { x, y, dx, dy } => Action.Scroll {
+            x: if x is .Some(v) { .Some(px_to_norm(v, view.width)) } else { .None },
+            y: if y is .Some(v) { .Some(px_to_norm(v, view.height)) } else { .None },
+            dx,
+            dy,
+        },
+        .Mark { x, y, label, color } => Action.Mark { x: px_to_norm(x, view.width), y: px_to_norm(y, view.height), label: label.clone(), color: color.clone() },
+        .Arrow { x, y, x2, y2 } => Action.Arrow {
+            x: px_to_norm(x, view.width),
+            y: px_to_norm(y, view.height),
+            x2: px_to_norm(x2, view.width),
+            y2: px_to_norm(y2, view.height),
+        },
+        .Draw { points, color } => {
+            let out: Vec<(f64, f64)> = []
+            for p in points {
+                out.push((px_to_norm(p.0, view.width), px_to_norm(p.1, view.height)))
+            }
+            Action.Draw { points: out, color: color.clone() }
+        },
+        .TypeText { text } => Action.TypeText { text: text.clone() },
+        .Key { combo } => Action.Key { combo: combo.clone() },
+        .Wait { ms } => Action.Wait { ms },
+        .Clear => Action.Clear,
+        .Done { text } => Action.Done { text: text.clone() },
+        .Ask { text } => Action.Ask { text: text.clone() },
+    }
+}
+
+pub fn actions_from_pixels(actions: Vec<Action>, view: Region) -> Vec<Action> {
+    let out: Vec<Action> = []
+    for a in actions {
+        out.push(action_from_pixels(a, view))
+    }
+    out
+}
+
+/// Convert a normalized action to global pixel coordinates inside a view.
+pub fn action_to_pixels(a: Action, view: Region) -> Action {
+    match a {
+        .Move { x, y } => {
+            let p: (f64, f64) = view_to_global_px(view, x, y)
+            Action.Move { x: p.0, y: p.1 }
+        },
+        .Click { x, y, button, count } => {
+            let p: (f64, f64) = view_to_global_px(view, x, y)
+            Action.Click { x: p.0, y: p.1, button, count }
+        },
+        .Drag { x, y, x2, y2, button, duration_ms } => {
+            let p: (f64, f64) = view_to_global_px(view, x, y)
+            let q: (f64, f64) = view_to_global_px(view, x2, y2)
+            Action.Drag { x: p.0, y: p.1, x2: q.0, y2: q.1, button, duration_ms }
+        },
+        .Scroll { x, y, dx, dy } => Action.Scroll {
+            x: if x is .Some(v) { .Some(view_to_global_px(view, v, 0.0).0) } else { .None },
+            y: if y is .Some(v) { .Some(view_to_global_px(view, 0.0, v).1) } else { .None },
+            dx,
+            dy,
+        },
+        .Mark { x, y, label, color } => {
+            let p: (f64, f64) = view_to_global_px(view, x, y)
+            Action.Mark { x: p.0, y: p.1, label: label.clone(), color: color.clone() }
+        },
+        .Arrow { x, y, x2, y2 } => {
+            let p: (f64, f64) = view_to_global_px(view, x, y)
+            let q: (f64, f64) = view_to_global_px(view, x2, y2)
+            Action.Arrow { x: p.0, y: p.1, x2: q.0, y2: q.1 }
+        },
+        .Draw { points, color } => {
+            let out: Vec<(f64, f64)> = []
+            for p in points {
+                let g: (f64, f64) = view_to_global_px(view, p.0, p.1)
+                out.push(g)
+            }
+            Action.Draw { points: out, color: color.clone() }
+        },
+        .TypeText { text } => Action.TypeText { text: text.clone() },
+        .Key { combo } => Action.Key { combo: combo.clone() },
+        .Wait { ms } => Action.Wait { ms },
+        .Clear => Action.Clear,
+        .Done { text } => Action.Done { text: text.clone() },
+        .Ask { text } => Action.Ask { text: text.clone() },
+    }
+}
+
+/// Global pixel coordinate for a normalized coordinate inside a view.
+pub fn view_to_global_px(view: Region, nx: f64, ny: f64) -> (f64, f64) {
+    (view.x + norm_to_px(nx, view.width), view.y + norm_to_px(ny, view.height))
+}
+
+pub fn parse_optional_bool(v: std.json.Value, key: str) -> bool {
+    opt_bool(v, key, false)
+}

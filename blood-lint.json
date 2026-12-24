@@ -1,0 +1,15 @@
+{
+  "lexicon": false,
+  "allow": [
+    "needless_clone",
+    "needless_get_cloned",
+    "swappable_str_params",
+    "bool_param_flag",
+    "large_copy_struct",
+    "manual_for_else",
+    "unmarked_copy",
+    "while_push_grow",
+    "eager_front_compact",
+    "unused_fails"
+  ]
+}

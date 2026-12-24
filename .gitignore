@@ -1,0 +1,13 @@
+.blood/
+build/
+target/
+/blood-drive
+helpers/bd-overlay
+helpers/generated/
+helpers/__pycache__/
+__pycache__/
+.env
+runs/
+*.log
+*.o
+*.out

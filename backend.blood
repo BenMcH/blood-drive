@@ -1,0 +1,50 @@
+namespace blood_drive
+
+pub struct CaptureResult {
+    pub png: Vec<u8>,
+    pub width: u64,
+    pub height: u64,
+    pub backend: str,
+}
+
+fn env_u64_or(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) {
+        try { std.num.parse_u64(v.trim())? } catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
+    } else { fallback }
+}
+
+pub fn backend_capture(info: PlatformInfo, crop: Option<Region>, override: str) -> CaptureResult needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
+    let name: str = if !override.is_empty() && override != "auto" { override } else { info.capture_backend.clone() }
+    if name == "fake" {
+        let w: u64 = env_u64_or("BLOOD_DRIVE_FAKE_WIDTH", 1280)
+        let h: u64 = env_u64_or("BLOOD_DRIVE_FAKE_HEIGHT", 720)
+        return CaptureResult { png: tiny_png(), width: w, height: h, backend: "fake".clone() }
+    }
+    if name == "none" || name == "unsupported" {
+        fail tool_error("no supported screen capture backend (install grim on wlroots, gnome-screenshot/spectacle, or run on X11 with ImageMagick/ffmpeg)")
+    }
+    linux_capture(name, info, crop)?
+}
+
+pub fn backend_execute(info: PlatformInfo, view: Region, action: Action) -> () needs { std.sys.Process, std.sys.Clock, LinuxInput } fails { ToolError } {
+    let name: str = info.input_backend.clone()
+    if name == "fake" { return () }
+    if name == "none" || name == "unsupported" {
+        fail tool_error("no supported input backend (need xdotool on X11, or ydotool/dotool/uinput on Wayland)")
+    }
+    linux_execute(name, info, view, action)?
+}
+
+pub fn backend_annotate(info: PlatformInfo, view: Region, actions: Vec<Action>) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
+    let name: str = info.overlay_backend.clone()
+    if name == "fake" { return () }
+    if name == "none" || name == "unsupported" {
+        fail tool_error("no overlay backend for this compositor (Wayland overlay needs layer-shell on KDE/sway/Hyprland; GNOME is not supported)")
+    }
+    linux_annotate(name, view, actions)?
+}
+
+pub fn backend_stop_overlay(info: PlatformInfo) -> () needs { std.sys.Process } fails { ToolError } {
+    if info.overlay_backend == "fake" || info.overlay_backend == "none" { return () }
+    linux_overlay_clear(info)
+}

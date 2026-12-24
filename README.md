@@ -1,0 +1,300 @@
+# blood-drive
+
+A Skydive-style desktop agent client written in **Blood 0.0.19**. Bring your own
+model tokens (OpenAI, OpenCode, OpenRouter, DeepSeek, Anthropic, Gemini, Ollama,
+LM Studio or any OpenAI-compatible endpoint) and let the model see the screen,
+click, type, scroll, annotate and finish tasks on your desktop.
+
+Two ways to use the same engine:
+
+- **`blood-drive agent "<goal>"`** — capture → model → action loop with approval,
+  guide-only and dry-run modes.
+- **`blood-drive mcp`** — a stdio Model Context Protocol server so Claude Code,
+  Codex, Cursor, OpenCode or any MCP client can observe and control the desktop.
+
+Linux (Wayland first, X11 supported) is implemented today. The engine is
+structured so macOS and Windows backends can be added behind the same platform
+layer.
+
+> Independent project. Inspired by OpenAI's Skydive announcement and by the
+> open-source [open-skydive](https://github.com/Valen-Team/open-skydive)
+> (Apache-2.0) reference; contains no OpenAI code, binaries, artwork or keys.
+
+## Status
+
+Verified on this repository's Ubuntu 24.04 test host:
+
+| Piece | State |
+| --- | --- |
+| MCP stdio server (newline JSON + Content-Length) | works; 6 protocol tests |
+| OpenAI Responses / Chat Completions / Anthropic wire formats | works; live 401 checks + mock-provider end-to-end loop |
+| OpenCode / OpenCode Go presets | works; live 401 checks (Go adds `x-opencode-session`) |
+| BYO-token config (`.env`, env, presets, redaction) | works; 4 config tests |
+| Linux capture via `grim` (wlroots/Sway/Hyprland) | verified in headless Sway |
+| Linux capture via ImageMagick `import` (X11) | implemented |
+| Linux capture via portal Screenshot helper | implemented (needs a live portal desktop to verify) |
+| Linux input via native `/dev/uinput` | events verified at kernel level; needs root on this host (`/dev/uinput` is root-only) or `scripts/install-uinput-udev.sh` |
+| Linux input via `xdotool` (X11/XWayland) | implemented |
+| Linux input via `wtype` (wlroots typing/keys only) | implemented |
+| Linux input via `ydotool` 0.1.8 | implemented (needs `ydotoold`) |
+| xdg-desktop-portal **RemoteDesktop** input + PipeWire live stream | **not yet** (see Roadmap) |
+| Click-through overlay annotations (Wayland layer-shell) | verified in headless Sway (pixel diff + screenshot) |
+| GNOME native Wayland overlay | not supported (GNOME lacks layer-shell) |
+| macOS / Windows backends | planned |
+| Realtime voice / continuous video stream | planned |
+
+Read the research and design notes in [`docs/`](docs/):
+
+- [`docs/SKYDIVE_RE.md`](docs/SKYDIVE_RE.md) — what OpenAI Skydive is, what is
+  publicly observable, how open-skydive maps to it, and what blood-drive adopts.
+- [`docs/PROVIDERS.md`](docs/PROVIDERS.md) — verified provider endpoints, wire
+  formats, env precedence, secret rules, action JSON protocol.
+- [`docs/LINUX_WAYLAND.md`](docs/LINUX_WAYLAND.md) — portal, PipeWire, uinput,
+  wlroots, layer-shell and headless test details.
+- [`docs/MCP.md`](docs/MCP.md) — MCP boundary, tool schemas and reference notes.
+- [`docs/BLOOD_RECIPES.md`](docs/BLOOD_RECIPES.md) — verified Blood 0.0.19 API
+  recipes used by this implementation.
+
+## Build and test
+
+Requires Blood 0.0.19 and Clang 16+ (see Blood's install docs). On CPUs without
+AVX2 set `BLOOD_CPU=generic`.
+
+```sh
+cd ~/blood/blood-drive
+export BLOOD_CPU=generic
+blood check
+blood test
+blood lint
+blood build --release -o blood-drive
+./blood-drive doctor
+```
+
+Optional overlay helper (Wayland layer-shell; needs `libwayland-dev`,
+`wayland-protocols`, `libcairo2-dev`, `clang`):
+
+```sh
+sh helpers/build-overlay.sh
+```
+
+Optional `/dev/uinput` permission rule (lets a local user create the virtual
+pointer/keyboard without sudo; review the script first):
+
+```sh
+sudo scripts/install-uinput-udev.sh
+```
+
+## Quickstart
+
+```sh
+# Read-only environment/config check (never captures the screen, never prints keys)
+./blood-drive doctor
+
+# Screenshot (PNG path) — JSON metadata + base64 PNG on stdout
+./blood-drive observe --out /tmp/screen.png
+
+# Direct actions (pixel coordinates in the current view)
+./blood-drive move 640 360
+./blood-drive click 640 360
+./blood-drive type "hello"
+./blood-drive key "ctrl+l"
+
+# Click-through annotations (mark/arrow/draw/clear)
+./blood-drive annotate --actions '[{"name":"mark","x":500,"y":500,"label":"target"}]'
+./blood-drive annotate --actions '[{"name":"clear"}]'
+
+# MCP server (newline-delimited JSON-RPC on stdin/stdout)
+./blood-drive mcp
+./blood-drive mcp --allow-live   # permits live client-requested input/overlay
+```
+
+On Wayland, capture uses `grim` on wlroots compositors or the portal helper
+otherwise; input uses `/dev/uinput` (root or udev rule), `ydotool` or `wtype`.
+On X11, capture uses ImageMagick `import` and input uses `xdotool`. Override
+the ladder with `BLOOD_DRIVE_CAPTURE`, `BLOOD_DRIVE_INPUT` or
+`BLOOD_DRIVE_OVERLAY` (for example `grim`, `portal-screenshot`, `x11-import`,
+`uinput`, `xdotool`, `wtype`, `ydotool`, `layer-shell`).
+
+## Agent mode (bring your own tokens)
+
+The model receives the newest screenshot plus a compact JSON context (goal,
+screen size, mode, recent actions, last result) and returns one JSON plan of
+1–8 actions in normalized `0..1000` coordinates. The loop executes approved
+actions, settles, captures again, and repeats until the model returns `done`,
+asks a question, the step cap is reached, or you deny an approval.
+
+```sh
+# OpenAI Responses API (default for openai)
+OPENAI_API_KEY=sk-... ./blood-drive agent "Open Settings and turn on dark mode"
+
+# OpenAI Chat Completions-compatible endpoint
+OPENAI_API_KEY=... ./blood-drive agent "Open the downloads page" \
+  --provider openai-chat --model gpt-6.1-terra
+
+# OpenCode (Console; or --provider opencode-go for the Go subscription)
+OPENCODE_API_KEY=... ./blood-drive agent "Summarize this page" \
+  --provider opencode --model deepseek-v4.1-flash
+
+# Local vision model (OpenAI-compatible)
+./blood-drive agent "What is on screen?" \
+  --provider ollama --model qwen3-vl:8b
+# LM Studio: --provider lmstudio --model <loaded-vision-model>
+
+# Any compatible endpoint
+BLOOD_DRIVE_BASE_URL=http://127.0.0.1:8080/v1 BLOOD_DRIVE_API_KEY=... \
+  ./blood-drive agent "..." --provider custom --model my-vision-model --protocol chat
+```
+
+Common options: `--dry-run` (plan only), `--guide-only` (annotations only, never
+inputs), `--approval ask|smart|auto` (default `smart`: prompts for click, drag,
+typing and key presses; `auto` skips prompts; destructive shortcuts are always
+refused), `--max-steps N` (default 12), `--once`, `--base-url`, `--protocol`.
+
+### Configuration
+
+Precedence: CLI flags > process environment > `.env` (or
+`BLOOD_DRIVE_ENV_FILE`) > preset defaults.
+
+| Variable | Purpose |
+| --- | --- |
+| `BLOOD_DRIVE_PROVIDER` | `openai`, `openai-chat`, `opencode`, `opencode-go`, `openrouter`, `deepseek`, `anthropic`, `gemini`, `ollama`, `lmstudio`, `custom` |
+| `BLOOD_DRIVE_MODEL` | exact model id |
+| `BLOOD_DRIVE_BASE_URL` | base URL override (cleartext `http://` allowed only for loopback) |
+| `BLOOD_DRIVE_API_KEY` | generic key (takes priority over provider fallback) |
+| `BLOOD_DRIVE_PROTOCOL` | `responses`, `chat` or `anthropic` |
+| `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL` | `openai` preset |
+| `OPENCODE_API_KEY`, `OPENCODE_MODEL` | `opencode` / `opencode-go` presets |
+| `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` | respective presets |
+| `OLLAMA_HOST`, `LMSTUDIO_HOST` | local server hosts (default `127.0.0.1:11434` / `:1234`) |
+| `BLOOD_DRIVE_APPROVAL` | `ask` / `smart` / `auto` |
+| `BLOOD_DRIVE_DRY_RUN`, `BLOOD_DRIVE_GUIDE_ONLY` | `1` to enable |
+| `BLOOD_DRIVE_REGION` | `x,y,width,height` capture region in pixels |
+| `BLOOD_DRIVE_CAPTURE`, `BLOOD_DRIVE_INPUT`, `BLOOD_DRIVE_OVERLAY` | backend names |
+| `BLOOD_DRIVE_MCP_ALLOW_LIVE` | `1` to permit MCP `live:true` |
+| `BLOOD_DRIVE_OVERLAY_LINGER_MS` | how long annotations stay visible (default 4000) |
+
+Provider presets and verified endpoints are in [`docs/PROVIDERS.md`](docs/PROVIDERS.md).
+Keys are held in process memory only, never written to state files, never
+logged, and are redacted to `set (N chars)` in status output.
+
+## MCP server
+
+`blood-drive mcp` speaks JSON-RPC 2.0 over stdio. It accepts newline-delimited
+JSON (the MCP 2025-06-18 stdio convention) and Content-Length framed messages.
+
+Tools:
+
+| Tool | Behaviour |
+| --- | --- |
+| `desktop_status` | read-only platform/backend/provider summary |
+| `desktop_observe` | capture (or load `image_path` / `image_url`) and return MCP image + metadata; optional `save_path` |
+| `desktop_annotate` | draw click-through marks/arrows/draws/clear on the overlay in pixel coords; dry-run unless `live:true` |
+| `desktop_act` | validate (dry-run) or execute pixel action list (`move`, `click`, `double_click`, `right_click`, `drag`, `scroll`, `type`, `key`, `wait`); `live:true` required for input |
+| `desktop_stop` | mark stopped, clear overlay |
+
+Safety model:
+
+- Input and overlay are **dry-run by default**. `live:true` only works if the
+  server was started with `--allow-live` (or `BLOOD_DRIVE_MCP_ALLOW_LIVE=1`).
+- MCP clients cannot self-approve; destructive shortcuts (`alt+f4`,
+  `ctrl+alt+del`, `super+q`, ...) are rejected in live MCP calls.
+- `BLOOD_DRIVE_GUIDE_ONLY=1` rejects input in live calls.
+- Tool errors return `{isError:true, content:[{type:"text", ...}]}`; protocol
+  errors use JSON-RPC error codes (`-32700`, `-32600`, `-32601`, `-32602`).
+
+Client config examples:
+
+```sh
+# Claude Code
+claude mcp add blood-drive -- /home/mchone/blood/blood-drive/blood-drive mcp
+
+# Codex (~/.codex/config.toml)
+# [mcp_servers.blood-drive]
+# command = "/home/mchone/blood/blood-drive/blood-drive"
+# args = ["mcp"]
+
+# Cursor (.cursor/mcp.json)
+# { "mcpServers": { "blood-drive": { "command": "/home/mchone/blood/blood-drive/blood-drive", "args": ["mcp"] } } }
+```
+
+Add `"--allow-live"` to the args when you want the MCP client to control the
+desktop (it will still be subject to guide-only mode and the destructive-shortcut
+block). For observation/annotation-only workflows leave it off.
+
+## Architecture
+
+```
+main.blood        CLI dispatch, direct commands, doctor/observe/annotate
+config.blood      providers, presets, .env parsing, redaction, URL guard
+types.blood       Action model, normalized<->pixel conversion, JSON parse/write
+image_util.blood  PNG dimensions, base64/data URLs
+platform.blood    environment probing and backend ladder
+driver.blood      capture/execute/annotate state, view tracking, status JSON
+backend.blood     backend dispatch + fake backend
+linux.blood       Linux capture/input/overlay backends
+linux_uinput.blood native /dev/uinput virtual absolute pointer + keyboard (FFI)
+provider.blood    OpenAI Responses/Chat/Anthropic HTTP clients + prompts
+agent.blood       capture -> model -> approve -> execute loop
+mcp.blood         MCP schemas, tools and JSON-RPC dispatch
+transport.blood   stdio line/framing loop
+helpers/bd-overlay.c   C Wayland layer-shell + cairo click-through overlay
+helpers/portal_bridge.py  portal Screenshot helper (python3-gi)
+helpers/build-overlay.sh  builds helpers/bd-overlay
+scripts/          probes, mock provider, end-to-end scripts, udev helper
+```
+
+Model-facing actions use normalized coordinates (`0..1000`); MCP and CLI
+actions use pixels relative to the current captured view and are converted at
+the boundary. With `BLOOD_DRIVE_REGION=x,y,w,h`, capture (where supported) and
+actions are scoped to that region; never expanded.
+
+## Tests and verification
+
+```sh
+BLOOD_CPU=generic blood check
+BLOOD_CPU=generic blood test        # 26 tests: types, config, MCP, provider
+BLOOD_CPU=generic blood lint
+
+# Agent loop against a deterministic mock provider (fake desktop, no input)
+sh scripts/e2e_fake_agent.sh
+
+# Headless Wayland integration: capture + overlay pixel diff
+sh scripts/wayland-e2e.sh
+# Plus kernel-level uinput verification (requires sudo for /dev/uinput)
+sh scripts/wayland-e2e.sh --with-input
+
+# Read-only environment/portal probe
+sh scripts/wayland-probe.sh
+```
+
+## Roadmap / missing pieces
+
+1. **Portal RemoteDesktop + PipeWire** live session helper: unprivileged input
+   on GNOME/KDE and continuous frame stream (reference implementation notes in
+   `docs/LINUX_WAYLAND.md`). The portal Screenshot helper already gives capture
+   on portal desktops.
+2. **macOS backend**: ScreenCaptureKit capture, CGEvent input, Accessibility
+   tree, overlay window.
+3. **Windows backend**: Windows Graphics Capture, SendInput, UIA.
+4. **Live/Realtime mode**: stream frames (paced by screen change) and audio to
+   OpenAI Realtime / Gemini Live with tool-call approval, as described in
+   `docs/PROVIDERS.md` §4.
+5. **Verification / locate tools**: model-graded `desktop_verify` and
+   `desktop_locate` plus OCR labels.
+6. **Persistent overlay daemon** so annotations accumulate and clear
+   immediately, and global emergency-stop hotkeys per compositor.
+7. **Safety polish**: region-scoped OCR secrets filter, per-action undo where
+   available, optional redaction of screenshots before upload.
+
+## Security notes
+
+- Only capture what you intend to share: the current screen is sent to your
+  configured model provider each planning step (or per `desktop_observe` call).
+- Do not put API keys in argv; use env or a private `.env`. Never commit `.env`.
+- Public providers must use HTTPS; cleartext `http://` base URLs are accepted
+  only for loopback hosts.
+- `/dev/uinput` access allows injecting arbitrary input into the session; grant
+  it only to trusted users. The overlay helper is click-through and advertises
+  no keyboard interactivity.
+- On Wayland, global emergency-stop hotkeys are not available to ordinary
+  clients; stop the agent process (Ctrl+C) or use the MCP `desktop_stop` tool.

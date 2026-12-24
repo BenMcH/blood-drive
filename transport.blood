@@ -1,0 +1,57 @@
+namespace blood_drive
+
+/// Stdio loop for `blood-drive mcp`: newline-delimited JSON-RPC, with
+/// Content-Length framing accepted when a client sends it (we reply in kind).
+pub fn run_stdio_mcp(mut d: Driver) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, LinuxInput } {
+    let reader: std.io.StdinLineReader = std.io.StdinLineReader.new(std.io.Options.default())
+    let out: std.io.StdoutWriter = std.io.StdoutWriter.with_capacity(65_536u64)
+    let framing_content_length: bool = false
+    let saw_length_header: bool = false
+    while true {
+        let line_opt: Option<str> = try { reader.next_line()? } catch {
+            std.sys.IoError { .. } => Option.None,
+            std.Malformed { .. } => Option.None,
+            std.io.TooLong { .. } => Option.None,
+        }
+        if line_opt is .None { break }
+        let raw: str = line_opt ?? ""
+        let line: str = raw.trim().clone()
+        if line.is_empty() { continue }
+        if line.starts_with("Content-Length:") || line.starts_with("content-length:") {
+            let n_text: str = line[15..].trim().clone()
+            let _ = try { std.num.parse_u64(n_text)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+            saw_length_header = true
+            framing_content_length = true
+            continue
+        }
+        if saw_length_header && (line.starts_with("Content-Type:") || line.starts_with("content-type:")) {
+            continue
+        }
+        let resp: str = handle_mcp_line(line, mut d)
+        let use_framing: bool = framing_content_length
+        framing_content_length = false
+        saw_length_header = false
+        if !resp.is_empty() {
+            let ok: bool = try {
+                if use_framing {
+                    out.write_str("Content-Length: ${resp.len()}\r\n\r\n")?
+                    out.write_str(resp)?
+                } else {
+                    out.write_str(resp)?
+                    out.write_byte(10u8)?
+                }
+                out.flush()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !ok { return 1 }
+        }
+    }
+    let finished: bool = try {
+        out.finish()?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let _ = finished
+    0
+}

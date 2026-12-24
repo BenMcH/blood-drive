@@ -1,0 +1,421 @@
+namespace blood_drive
+
+pub const PROTOCOL_VERSION: str = "2025-06-18"
+
+const TOOLS_JSON: str = """
+[
+  {
+    "name": "desktop_status",
+    "description": "Read-only blood-drive status: platform, session, capture/input/overlay backends, available tools, live-execution flag, guide-only mode, current view, and redacted provider. Never captures the screen and never returns secrets.",
+    "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+  },
+  {
+    "name": "desktop_observe",
+    "description": "Capture the shared desktop view (or primary monitor) and return a PNG image content block plus JSON metadata. Optionally load image_path or image_url instead of capturing, and optionally save the PNG with save_path.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "image_path": { "type": "string", "description": "Regular local PNG file to return instead of capturing." },
+        "image_url": { "type": "string", "description": "data:image/png;base64,... image to return instead of capturing." },
+        "save_path": { "type": "string", "description": "Optional path to save the captured PNG." }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "desktop_annotate",
+    "description": "Draw click-through annotations (mark, arrow, draw, clear) on the desktop overlay in pixel coordinates for the current view. Does not click, type or scroll. Dry-run by default; set live:true to draw (requires the server live opt-in).",
+    "inputSchema": {
+      "type": "object",
+      "required": ["actions"],
+      "properties": {
+        "actions": { "type": "array", "minItems": 1, "maxItems": 8, "items": { "type": "object" } },
+        "live": { "type": "boolean", "default": false }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "desktop_act",
+    "description": "Validate and optionally execute desktop input actions (move, click, double_click, right_click, drag, scroll, type, key, wait) in pixel coordinates for the current view. Dry-run by default (live:false). live:true requires the server to be started with --allow-live and rejects destructive shortcuts; there is no way for a client to self-approve.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["actions"],
+      "properties": {
+        "actions": { "type": "array", "minItems": 1, "maxItems": 8, "items": { "type": "object" } },
+        "goal": { "type": "string", "maxLength": 200 },
+        "live": { "type": "boolean", "default": false }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "desktop_stop",
+    "description": "Mark the desktop session stopped, cancel pending work, and clear the overlay when clear is true.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "clear": { "type": "boolean", "default": true }
+      },
+      "additionalProperties": false
+    }
+  }
+]
+"""
+
+pub struct ToolOutput {
+    pub text: str,
+    pub image_base64: str,
+    pub image_mime: str,
+    pub is_error: bool,
+}
+
+fn output_text(text: str) -> ToolOutput {
+    ToolOutput { text: text.clone(), image_base64: "", image_mime: "image/png", is_error: false }
+}
+
+fn output_error(text: str) -> ToolOutput {
+    ToolOutput { text: text.clone(), image_base64: "", image_mime: "image/png", is_error: true }
+}
+
+fn mcp_get_str(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(f) { f.as_str() } else { .None }
+}
+
+fn mcp_get_bool(v: std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(f) { f.as_bool() } else { .None }
+}
+
+fn mcp_get_owned(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(f) { .Some(f.to_owned()) } else { .None }
+}
+
+fn tool_output_json(out: ToolOutput) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    if out.is_error { w.field_bool("isError", true) }
+    w.key("content")
+    w.begin_array()
+    if !out.image_base64.is_empty() {
+        w.begin_object()
+        w.field_str("type", "image")
+        w.field_str("data", out.image_base64)
+        w.field_str("mimeType", out.image_mime)
+        w.end_object()
+    }
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", out.text)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+fn result_json(id_json: str, result_raw: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    let _ = try { w.field_raw("id", id_json)? } catch { std.json.Bad { .. } => w.field_null("id") }
+    let _ = try { w.field_raw("result", result_raw)? } catch { std.json.Bad { .. } => w.field_null("result") }
+    w.end_object()
+    w.finish()
+}
+
+fn error_json(id_json: str, code: i64, message: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    let _ = try { w.field_raw("id", id_json)? } catch { std.json.Bad { .. } => w.field_null("id") }
+    w.key("error")
+    w.begin_object()
+    w.field_i64("code", code)
+    w.field_str("message", message)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+fn initialize_result(params: std.json.Value) -> str {
+    let requested: Option<str> = mcp_get_str(params, "protocolVersion")
+    let version: str = if requested is .Some(v) && !v.is_empty() { v } else { PROTOCOL_VERSION }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("protocolVersion", version)
+    w.key("capabilities")
+    w.begin_object()
+    w.key("tools")
+    w.begin_object()
+    w.field_bool("listChanged", false)
+    w.end_object()
+    w.end_object()
+    w.key("serverInfo")
+    w.begin_object()
+    w.field_str("name", "blood-drive")
+    w.field_str("version", VERSION)
+    w.end_object()
+    w.field_str("instructions", "Desktop control for agents. Call desktop_observe before desktop_act. Coordinates for MCP actions are pixels in the current view. Live input is disabled unless the server was started with --allow-live; there is no client-side approval bypass. Model provider keys live only in the blood-drive process environment.")
+    w.end_object()
+    w.finish()
+}
+
+fn parse_data_url(url: str) -> (str, Vec<u8>) fails { BadInput } {
+    let marker: str = ";base64,"
+    let at: u64 = try { url.find(marker)? } catch { std.NotFound { .. } => fail BadInput { message: "image_url must be a base64 data URL" } }
+    if !url.starts_with("data:image/") { fail BadInput { message: "image_url must start with data:image/" } }
+    let header: str = url[0..at].clone()
+    let mime: str = header[5..header.len()].clone()
+    let payload: str = url[at + marker.len()..].trim().clone()
+    let bytes: Vec<u8> = try { std.enc.base64_decode_vec(payload, .Standard)? } catch { std.Malformed { .. } => fail BadInput { message: "image_url has invalid base64" } }
+    (mime, bytes)
+}
+
+fn meta_json(width: u64, height: u64, view: Region, backend: str, mime: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("width", width)
+    w.field_u64("height", height)
+    w.field_str("media_type", mime)
+    w.field_str("backend", backend)
+    w.key("view")
+    write_view(mut w, view)
+    w.end_object()
+    w.finish()
+}
+
+fn save_png(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { ToolError } {
+    let _ = try { std.sys.Fs.write(path, bytes)? } catch { std.sys.IoError { .. } => fail tool_error("could not write ${path}") }
+}
+
+fn tool_observe(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError, BadInput } {
+    let save_path: str = mcp_get_str(args, "save_path") ?? ""
+    if mcp_get_owned(args, "image_path") is .Some(v) {
+        let path: str = v.as_str() ?? ""
+        if path.is_empty() { fail BadInput { message: "image_path is empty" } }
+        let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail tool_error("could not read ${path}") }
+        let info: PngInfo = png_dimensions_or(bytes, 0, 0)
+        let view: Region = full_region(info.width.to_f64(), info.height.to_f64())
+        return ToolOutput {
+            text: meta_json(info.width, info.height, view, "image_path", "image/png"),
+            image_base64: base64_png(bytes),
+            image_mime: "image/png",
+            is_error: false,
+        }
+    }
+    if mcp_get_owned(args, "image_url") is .Some(v) {
+        let url: str = v.as_str() ?? ""
+        let pair: (str, Vec<u8>) = parse_data_url(url)?
+        let mime: str = pair.0
+        let bytes: Vec<u8> = pair.1
+        let info: PngInfo = png_dimensions_or(bytes, 0, 0)
+        let view: Region = full_region(info.width.to_f64(), info.height.to_f64())
+        return ToolOutput {
+            text: meta_json(info.width, info.height, view, "image_url", mime),
+            image_base64: base64_png(bytes),
+            image_mime: mime,
+            is_error: false,
+        }
+    }
+    let obs: Observation = d.observe()?
+    if !save_path.is_empty() {
+        save_png(save_path, obs.png.clone())?
+    }
+    ToolOutput {
+        text: meta_json(obs.width, obs.height, obs.view, obs.backend, "image/png"),
+        image_base64: base64_png(obs.png),
+        image_mime: "image/png",
+        is_error: false,
+    }
+}
+
+fn tool_annotate(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError, BadInput } {
+    let actions_val: std.json.Value = match mcp_get_owned(args, "actions") {
+        .Some(v) => v,
+        .None => fail BadInput { message: "missing actions array" },
+    }
+    let parsed: Vec<Action> = parse_actions(actions_val)?
+    if parsed.is_empty() { fail BadInput { message: "actions must not be empty" } }
+    if parsed.len() > 8 { fail BadInput { message: "at most 8 actions per call" } }
+    for a in parsed {
+        match a {
+            .Mark { .. } => (),
+            .Arrow { .. } => (),
+            .Draw { .. } => (),
+            .Clear => (),
+            _ => fail BadInput { message: "desktop_annotate accepts only mark, arrow, draw and clear" },
+        }
+    }
+    let live: bool = mcp_get_bool(args, "live") ?? false
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    if !live {
+        w.field_str("mode", "dry-run")
+        w.field_bool("executed", false)
+        w.field_str("actions", describe_actions(parsed))
+        w.field_str("note", "Pass live:true with a server started with --allow-live to draw on the overlay.")
+        w.end_object()
+        return output_text(w.finish())
+    }
+    if !d.allow_live {
+        return output_error("live execution is disabled; restart `blood-drive mcp --allow-live` (or set BLOOD_DRIVE_MCP_ALLOW_LIVE=1)")
+    }
+    d.ensure_view()?
+    let converted: Vec<Action> = actions_from_pixels(parsed, d.view)
+    d.annotate(converted)?
+    w.field_str("status", "drawing")
+    w.field_bool("executed", true)
+    w.end_object()
+    output_text(w.finish())
+}
+
+fn tool_act(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, LinuxInput } fails { ToolError, BadInput } {
+    let actions_val: std.json.Value = match mcp_get_owned(args, "actions") {
+        .Some(v) => v,
+        .None => fail BadInput { message: "missing actions array" },
+    }
+    let parsed: Vec<Action> = parse_actions(actions_val)?
+    if parsed.is_empty() { fail BadInput { message: "actions must not be empty" } }
+    if parsed.len() > 8 { fail BadInput { message: "at most 8 actions per call" } }
+    let live: bool = mcp_get_bool(args, "live") ?? false
+    let w: std.json.Writer = std.json.Writer.new()
+    if !live || d.dry_run {
+        w.begin_object()
+        w.field_str("mode", "dry-run")
+        w.field_bool("executed", false)
+        w.key("actions")
+        w.begin_array()
+        for a in parsed {
+            write_action(mut w, a)
+        }
+        w.end_array()
+        w.field_str("description", describe_actions(parsed))
+        w.field_str("note", "Validation only. Pass live:true to a server started with --allow-live to execute.")
+        w.end_object()
+        return output_text(w.finish())
+    }
+    if !d.allow_live {
+        return output_error("live execution is disabled; restart `blood-drive mcp --allow-live` (or set BLOOD_DRIVE_MCP_ALLOW_LIVE=1)")
+    }
+    if d.guide_only {
+        for a in parsed {
+            if is_input_action(a) { return output_error("guide-only mode rejects input actions") }
+        }
+    }
+    for a in parsed {
+        match a {
+            .Key { combo } => if is_destructive_key(combo) { return output_error("refusing destructive keyboard shortcut '${combo}' without interactive approval") },
+            _ => (),
+        }
+    }
+    d.ensure_view()?
+    let converted: Vec<Action> = actions_from_pixels(parsed, d.view)
+    let executed: u64 = 0
+    for i in 0..converted.len() {
+        let a: Action = converted.get_cloned(i) ?? Action.Wait { ms: 0 }
+        let failed: Option<str> = try { d.apply(a)?; Option.None } catch { ToolError { message } => Option.Some(message) }
+        if failed is .Some(message) {
+            w.begin_object()
+            w.field_str("status", "failed")
+            w.field_u64("executed", executed)
+            w.field_str("error", message)
+            w.end_object()
+            let out: ToolOutput = output_text(w.finish())
+            out.is_error = true
+            return out
+        }
+        executed += 1
+    }
+    w.begin_object()
+    w.field_str("status", "executed")
+    w.field_bool("executed", true)
+    w.field_u64("count", executed)
+    w.key("actions")
+    w.begin_array()
+    for a in parsed {
+        write_action(mut w, a)
+    }
+    w.end_array()
+    w.end_object()
+    output_text(w.finish())
+}
+
+fn tool_stop(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process } fails { ToolError } {
+    let clear: bool = mcp_get_bool(args, "clear") ?? true
+    d.stop(clear)?
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("status", "stopped")
+    w.field_bool("overlay_cleared", clear)
+    w.end_object()
+    output_text(w.finish())
+}
+
+fn run_tool(name: str, args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, LinuxInput } fails { ToolError, BadInput } {
+    if name == "desktop_status" {
+        output_text(d.status_json())
+    } else if name == "desktop_observe" {
+        tool_observe(args, mut d)?
+    } else if name == "desktop_annotate" {
+        tool_annotate(args, mut d)?
+    } else if name == "desktop_act" {
+        tool_act(args, mut d)?
+    } else if name == "desktop_stop" {
+        tool_stop(args, mut d)?
+    } else {
+        fail BadInput { message: "unknown tool: ${name}" }
+    }
+}
+
+/// Handle one JSON-RPC/MCP message line. Returns "" for notifications.
+pub fn handle_mcp_line(text: str, mut d: Driver) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, LinuxInput } {
+    let trimmed: str = text.trim().clone()
+    if trimmed.is_empty() { return "" }
+    let parsed: std.json.Value = try { std.json.Value.parse(trimmed)? } catch { std.json.Bad { .. } => return error_json("null", -32700, "Parse error") }
+    if !parsed.is_object() { return error_json("null", -32600, "Invalid Request") }
+    let id_opt: Option<std.json.Value> = mcp_get_owned(parsed, "id")
+    let id_json: str = if id_opt is .Some(v) { v.encode() } else { "null" }
+    let method_opt: Option<str> = mcp_get_str(parsed, "method")
+    if method_opt is .None {
+        if id_opt is .None { return "" }
+        return error_json(id_json, -32600, "Invalid Request: missing method")
+    }
+    let method: str = method_opt ?? ""
+    if id_opt is .None {
+        // Notifications (notifications/initialized, notifications/cancelled, ...) need no reply.
+        return ""
+    }
+    let params: std.json.Value = if mcp_get_owned(parsed, "params") is .Some(p) { p } else { std.json.Value.parse("{}") ?? .Null }
+    if method == "initialize" {
+        return result_json(id_json, initialize_result(params))
+    }
+    if method == "ping" {
+        return result_json(id_json, "{}")
+    }
+    if method == "tools/list" {
+        let w: std.json.Writer = std.json.Writer.new()
+        let tools_val: std.json.Value = std.json.Value.parse(TOOLS_JSON) ?? .Null
+        w.begin_object()
+        w.field("tools", tools_val)
+        w.end_object()
+        return result_json(id_json, w.finish())
+    }
+    if method == "tools/call" {
+        let name: str = match mcp_get_str(params, "name") {
+            .Some(n) => n,
+            .None => return error_json(id_json, -32602, "Invalid params: missing tool name"),
+        }
+        let args: std.json.Value = if mcp_get_owned(params, "arguments") is .Some(a) { a } else { std.json.Value.parse("{}") ?? .Null }
+        let known: bool = name == "desktop_status" || name == "desktop_observe" || name == "desktop_annotate" || name == "desktop_act" || name == "desktop_stop"
+        if !known {
+            return error_json(id_json, -32602, "Unknown tool: ${name}")
+        }
+        let out: ToolOutput = try {
+            run_tool(name, args, mut d)?
+        } catch {
+            ToolError { message } => output_error(message),
+            BadInput { message } => output_error(message),
+        }
+        return result_json(id_json, tool_output_json(out))
+    }
+    error_json(id_json, -32601, "Method not found: ${method}")
+}

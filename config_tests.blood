@@ -1,0 +1,43 @@
+namespace blood_drive
+
+test "parses dotenv with quotes and export" {
+    let entries: Vec<(str, str)> = parse_env_text("# comment\nexport FOO=bar\nQUOTED=\"hello world\"\nSINGLE='x=1'\nEMPTY=\nPLAIN=a=b\n")
+    assert entries.len() == 5
+    let p0: (str, str) = entries.get_cloned(0) ?? ("", "")
+    assert p0.0 == "FOO"
+    assert p0.1 == "bar"
+    let p2: (str, str) = entries.get_cloned(2) ?? ("", "")
+    assert p2.1 == "x=1"
+    let p3: (str, str) = entries.get_cloned(3) ?? ("", "")
+    assert p3.1 == ""
+    let p4: (str, str) = entries.get_cloned(4) ?? ("", "")
+    assert p4.1 == "a=b"
+}
+
+test "provider names and styles parse" {
+    assert parse_provider_name("openai") == .Some(.OpenAi)
+    assert parse_provider_name("OpenCode-Go") == .Some(.OpenCodeGo)
+    assert parse_provider_name("lm-studio") == .Some(.LmStudio)
+    assert parse_provider_name("nope") is .None
+    assert parse_approval("Smart") == .Some(.Smart)
+    assert parse_approval("yolo") == .Some(.Auto)
+    assert parse_api_style("chat") == .Some(.ChatCompletions)
+    assert parse_api_style("responses") == .Some(.Responses)
+}
+
+test "region parses" {
+    assert parse_region("10,20,300,400") is .Some
+    let r: Region = parse_region("10,20,300,400") ?? Region { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }
+    assert r.x == 10.0
+    assert r.width == 300.0
+    assert parse_region("10,20,0,400") is .None
+    assert parse_region("1,2,3") is .None
+    assert parse_region("a,b,c,d") is .None
+}
+
+test "secret redaction" {
+    assert redact_secret("") == "(none)"
+    assert redact_secret("sk-123456") == "set (9 chars)"
+    assert mask_base_url("https://user:pass@example.com/v1?key=abc") == "https://***@example.com/v1"
+    assert mask_base_url("https://opencode.ai/zen/v1") == "https://opencode.ai/zen/v1"
+}

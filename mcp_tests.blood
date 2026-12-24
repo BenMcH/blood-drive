@@ -1,0 +1,112 @@
+namespace blood_drive
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null }
+}
+
+fn jidx(v: std.json.Value, i: u64) -> std.json.Value {
+    if v.at_view(i) is .Some(x) { x.to_owned() } else { .Null }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+fn call_line(line: str, mut d: Driver) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, LinuxInput } {
+    let response: str = handle_mcp_line(line, mut d)
+    std.json.Value.parse(response) ?? .Null
+}
+
+fn content_text(resp: std.json.Value) -> str {
+    let content: std.json.Value = jget(jget(resp, "result"), "content")
+    for i in 0..content.len() {
+        let item: std.json.Value = jidx(content, i)
+        if jstr(item, "type") == "text" { return jstr(item, "text") }
+    }
+    ""
+}
+
+test "mcp initialize and tools list" {
+    provide { std.sys.Host } {
+        provide { LinuxInput } {
+        let d: Driver = driver_new_fake(false, false, false, .None)
+        let init: std.json.Value = call_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#, mut d)
+        let r0: std.json.Value = jget(init, "result")
+        assert jstr(r0, "protocolVersion") == "2024-11-05"
+        assert jstr(jget(r0, "serverInfo"), "name") == "blood-drive"
+        let listed: std.json.Value = call_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, mut d)
+        let tools: std.json.Value = jget(jget(listed, "result"), "tools")
+        assert tools.len() == 5
+        assert handle_mcp_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, mut d) == ""
+        }
+    }
+}
+
+test "mcp observe returns image and view" {
+    provide { std.sys.Host } {
+        provide { LinuxInput } {
+        let d: Driver = driver_new_fake(false, false, false, .None)
+        let resp: std.json.Value = call_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"desktop_observe","arguments":{}}}"#, mut d)
+        let img: std.json.Value = jidx(jget(jget(resp, "result"), "content"), 0)
+        assert jstr(img, "type") == "image"
+        let raw: Vec<u8> = decode_base64(jstr(img, "data")) ?? []
+        assert png_dimensions(raw) is .Some
+        assert d.has_view
+        assert d.view.width == 1280.0
+        assert d.view.height == 720.0
+        }
+    }
+}
+
+test "mcp act is dry-run by default and blocks live without opt-in" {
+    provide { std.sys.Host } {
+        provide { LinuxInput } {
+        let d: Driver = driver_new_fake(false, false, false, .None)
+        let dry: std.json.Value = call_line(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"desktop_act","arguments":{"actions":[{"name":"click","x":640,"y":360}]}}}"#, mut d)
+        assert content_text(dry).contains("dry-run")
+        let live: std.json.Value = call_line(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"desktop_act","arguments":{"actions":[{"name":"click","x":640,"y":360}],"live":true}}}"#, mut d)
+        let result: std.json.Value = jget(live, "result")
+        assert (jget(result, "isError").as_bool() ?? false)
+        }
+    }
+}
+
+test "mcp live act executes and rejects destructive keys" {
+    provide { std.sys.Host } {
+        provide { LinuxInput } {
+        let d: Driver = driver_new_fake(true, false, false, .None)
+        let ok: std.json.Value = call_line(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"desktop_act","arguments":{"actions":[{"name":"click","x":640,"y":360},{"name":"type","text":"hi"}],"live":true}}}"#, mut d)
+        let ok_text: str = content_text(ok)
+        assert ok_text.contains("executed")
+        assert ok_text.contains("\"count\":2")
+        let bad: std.json.Value = call_line(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"desktop_act","arguments":{"actions":[{"name":"key","key":"alt+f4"}],"live":true}}}"#, mut d)
+        assert content_text(bad).contains("destructive")
+        }
+    }
+}
+
+test "mcp guide-only rejects input and annotate works" {
+    provide { std.sys.Host } {
+        provide { LinuxInput } {
+        let d: Driver = driver_new_fake(true, true, false, .None)
+        let blocked: std.json.Value = call_line(r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"desktop_act","arguments":{"actions":[{"name":"click","x":10,"y":10}],"live":true}}}"#, mut d)
+        assert content_text(blocked).contains("guide-only")
+        let annotate: std.json.Value = call_line(r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"desktop_annotate","arguments":{"actions":[{"name":"mark","x":100,"y":100,"label":"here"}],"live":true}}}"#, mut d)
+        assert content_text(annotate).contains("drawing")
+        }
+    }
+}
+
+test "mcp protocol errors" {
+    provide { std.sys.Host } {
+        provide { LinuxInput } {
+        let d: Driver = driver_new_fake(false, false, false, .None)
+        let parse_err: std.json.Value = call_line("{not json", mut d)
+        assert parse_err.get_view("error") is .Some
+        let unknown: std.json.Value = call_line(r#"{"jsonrpc":"2.0","id":10,"method":"nope"}"#, mut d)
+        assert jstr(jget(unknown, "error"), "message").contains("Method not found")
+        let unknown_tool: std.json.Value = call_line(r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"nope","arguments":{}}}"#, mut d)
+        assert jstr(jget(unknown_tool, "error"), "message").contains("Unknown tool")
+        }
+    }
+}

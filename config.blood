@@ -1,0 +1,457 @@
+namespace blood_drive
+
+@derive(Copy, Eq, Show)
+pub enum ProviderKind {
+    OpenAi,
+    OpenAiChat,
+    OpenCode,
+    OpenCodeGo,
+    OpenRouter,
+    DeepSeek,
+    Anthropic,
+    Gemini,
+    Ollama,
+    LmStudio,
+    Custom,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ApiStyle {
+    Responses,
+    ChatCompletions,
+    AnthropicMessages,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Approval {
+    Ask,
+    Smart,
+    Auto,
+}
+
+@derive(Copy, Show)
+pub struct Region {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+pub struct ProviderConfig {
+    pub kind: ProviderKind,
+    pub name: str,
+    pub base_url: str,
+    pub model: str,
+    pub api_key: str,
+    pub style: ApiStyle,
+    pub key_env: str,
+}
+
+pub struct Config {
+    pub provider: ProviderConfig,
+    pub approval: Approval,
+    pub guide_only: bool,
+    pub dry_run: bool,
+    pub max_steps: u64,
+    pub max_actions_per_step: u64,
+    pub settle_ms: u64,
+    pub request_timeout_ms: u64,
+    pub max_image_width: u64,
+    pub capture_override: str,
+    pub input_override: str,
+    pub overlay_override: str,
+    pub allow_live_mcp: bool,
+    pub screen_region: Option<Region>,
+    pub state_dir: str,
+}
+
+pub fn ProviderKind.name(k: ProviderKind) -> str {
+    match k {
+        .OpenAi => "openai",
+        .OpenAiChat => "openai-chat",
+        .OpenCode => "opencode",
+        .OpenCodeGo => "opencode-go",
+        .OpenRouter => "openrouter",
+        .DeepSeek => "deepseek",
+        .Anthropic => "anthropic",
+        .Gemini => "gemini",
+        .Ollama => "ollama",
+        .LmStudio => "lmstudio",
+        .Custom => "custom",
+    }
+}
+
+pub fn ApiStyle.name(s: ApiStyle) -> str {
+    match s {
+        .Responses => "responses",
+        .ChatCompletions => "chat",
+        .AnthropicMessages => "anthropic",
+    }
+}
+
+pub fn Approval.name(a: Approval) -> str {
+    match a {
+        .Ask => "ask",
+        .Smart => "smart",
+        .Auto => "auto",
+    }
+}
+
+pub fn parse_approval(text: str) -> Option<Approval> {
+    let t: str = std.text.lower(text.trim())
+    if t == "ask" || t == "always" { .Some(.Ask) } else if t == "smart" { .Some(.Smart) } else if t == "auto" || t == "turbo" || t == "yolo" { .Some(.Auto) } else { .None }
+}
+
+pub fn parse_api_style(text: str) -> Option<ApiStyle> {
+    let t: str = std.text.lower(text.trim())
+    if t == "responses" || t == "response" { .Some(.Responses) } else if t == "chat" || t == "chat_completions" || t == "chat-completions" || t == "completions" { .Some(.ChatCompletions) } else if t == "anthropic" || t == "messages" { .Some(.AnthropicMessages) } else { .None }
+}
+
+pub fn parse_provider_name(text: str) -> Option<ProviderKind> {
+    let t: str = std.text.lower(text.trim())
+    if t == "openai" || t == "openai-responses" || t == "responses" { .Some(.OpenAi) } else if t == "openai-chat" || t == "chat" || t == "openai-compatible" { .Some(.OpenAiChat) } else if t == "opencode" || t == "opencode-zen" || t == "zen" { .Some(.OpenCode) } else if t == "opencode-go" { .Some(.OpenCodeGo) } else if t == "openrouter" { .Some(.OpenRouter) } else if t == "deepseek" { .Some(.DeepSeek) } else if t == "anthropic" || t == "claude" { .Some(.Anthropic) } else if t == "gemini" || t == "google" { .Some(.Gemini) } else if t == "ollama" { .Some(.Ollama) } else if t == "lmstudio" || t == "lm-studio" { .Some(.LmStudio) } else if t == "custom" || t == "compatible" { .Some(.Custom) } else { .None }
+}
+
+fn lookup_env_file(entries: Vec<(str, str)>, name: str) -> Option<str> {
+    for i in 0..entries.len() {
+        if entries.get_cloned(i) is .Some(pair) {
+            if pair.0 == name { return .Some(pair.1) }
+        }
+    }
+    .None
+}
+
+/// Process environment wins over `.env` values.
+fn setting(entries: Vec<(str, str)>, name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) { .Some(v) } else { lookup_env_file(entries, name) }
+}
+
+fn setting_or(entries: Vec<(str, str)>, name: str, fallback: str) -> str needs { std.sys.Env } {
+    setting(entries, name) ?? fallback
+}
+
+fn first_setting(entries: Vec<(str, str)>, names: Vec<str>) -> Option<str> needs { std.sys.Env } {
+    for i in 0..names.len() {
+        if names.get_view(i) is .Some(n) {
+            if setting(entries, n) is .Some(v) {
+                if !v.trim().is_empty() { return .Some(v.trim().clone()) }
+            }
+        }
+    }
+    .None
+}
+
+fn parse_dotenv_bool(value: str) -> bool {
+    let t: str = std.text.lower(value.trim())
+    t == "1" || t == "true" || t == "yes" || t == "on"
+}
+
+pub fn parse_env_text(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for line in text.lines() {
+        let trimmed: str = line.trim().clone()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        let body: str = if trimmed.starts_with("export ") { trimmed[7..].trim().clone() } else { trimmed.clone() }
+        let eq: Option<u64> = try { .Some(body.find("=")?) } catch { std.NotFound { .. } => .None }
+        if eq is .Some(at) {
+            let key: str = body[0..at].trim().clone()
+            let raw: str = body[at + 1..].trim().clone()
+            let value: str = if raw.len() >= 2 {
+                let first: u8 = raw.byte(0)
+                let last: u8 = raw.byte(raw.len() - 1)
+                if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) { raw[1..raw.len() - 1].clone() } else { raw.clone() }
+            } else { raw.clone() }
+            if !key.is_empty() { out.push((key.clone(), value.clone())) }
+        }
+    }
+    out
+}
+
+fn load_env_file(path: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    if path.is_empty() { return [] }
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return [] }
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+    if text is .Some(t) { parse_env_text(t) } else { [] }
+}
+
+fn resolve_provider(entries: Vec<(str, str)>, provider_arg: str) -> ProviderKind needs { std.sys.Env } fails { BadInput } {
+    let raw: str = if !provider_arg.is_empty() {
+        provider_arg
+    } else if setting(entries, "BLOOD_DRIVE_PROVIDER") is .Some(v) && !v.trim().is_empty() {
+        v.clone()
+    } else if setting(entries, "OPENCODE_API_KEY") is .Some(v) && !v.trim().is_empty() {
+        "opencode"
+    } else if setting(entries, "OPENAI_API_KEY") is .Some(v) && !v.trim().is_empty() {
+        "openai"
+    } else {
+        "openai"
+    }
+    if parse_provider_name(raw) is .Some(k) { k } else {
+        fail BadInput { message: "unknown provider '${raw}' (try openai, openai-chat, opencode, openrouter, deepseek, anthropic, gemini, ollama, lmstudio, custom)" }
+    }
+}
+
+fn required_secret(entries: Vec<(str, str)>, env_name: str) -> str needs { std.sys.Env } fails { BadInput } {
+    if setting(entries, env_name) is .Some(v) && !v.trim().is_empty() { return v.trim().clone() }
+    fail BadInput { message: "missing ${env_name}; export it or put it in .env" }
+}
+
+fn provider_defaults(kind: ProviderKind, entries: Vec<(str, str)>, model_arg: str, base_arg: str, style_arg: str) -> ProviderConfig needs { std.sys.Env } fails { BadInput } {
+    let out: ProviderConfig = ProviderConfig {
+        kind,
+        name: kind.name(),
+        base_url: "",
+        model: "",
+        api_key: "",
+        style: .ChatCompletions,
+        key_env: "",
+    }
+    if kind == .OpenAi {
+        ProviderConfig {
+            base_url: first_setting(entries, ["BLOOD_DRIVE_BASE_URL", "OPENAI_BASE_URL"]) ?? "https://api.openai.com/v1",
+            model: if !model_arg.is_empty() { model_arg } else { first_setting(entries, ["BLOOD_DRIVE_MODEL", "OPENAI_MODEL"]) ?? "gpt-6.1-terra" },
+            api_key: required_secret(entries, "OPENAI_API_KEY")?,
+            style: .Responses,
+            key_env: "OPENAI_API_KEY",
+            ..out
+        }
+    } else if kind == .OpenAiChat {
+        ProviderConfig {
+            base_url: first_setting(entries, ["BLOOD_DRIVE_BASE_URL", "OPENAI_BASE_URL"]) ?? "https://api.openai.com/v1",
+            model: if !model_arg.is_empty() { model_arg } else { first_setting(entries, ["BLOOD_DRIVE_MODEL", "OPENAI_MODEL"]) ?? "gpt-6.1-terra" },
+            api_key: setting(entries, "OPENAI_API_KEY") ?? "",
+            style: .ChatCompletions,
+            key_env: "OPENAI_API_KEY",
+            ..out
+        }
+    } else if kind == .OpenCode {
+        let base: str = first_setting(entries, ["BLOOD_DRIVE_BASE_URL", "OPENCODE_BASE_URL"]) ?? "https://opencode.ai/inference/openai/v1"
+        let model: str = if !model_arg.is_empty() { model_arg } else { first_setting(entries, ["BLOOD_DRIVE_MODEL", "OPENCODE_MODEL"]) ?? "" }
+        if model.is_empty() { fail BadInput { message: "set BLOOD_DRIVE_MODEL (or --model) to an OpenCode model id" } }
+        ProviderConfig {
+            base_url: base,
+            model,
+            api_key: required_secret(entries, "OPENCODE_API_KEY")?,
+            style: .ChatCompletions,
+            key_env: "OPENCODE_API_KEY",
+            ..out
+        }
+    } else if kind == .OpenCodeGo {
+        let base: str = first_setting(entries, ["BLOOD_DRIVE_BASE_URL", "OPENCODE_BASE_URL"]) ?? "https://opencode.ai/inference/go/openai/v1"
+        let model: str = if !model_arg.is_empty() { model_arg } else { first_setting(entries, ["BLOOD_DRIVE_MODEL", "OPENCODE_MODEL"]) ?? "" }
+        if model.is_empty() { fail BadInput { message: "set BLOOD_DRIVE_MODEL (or --model) to an OpenCode Go model id" } }
+        ProviderConfig {
+            base_url: base,
+            model,
+            api_key: required_secret(entries, "OPENCODE_API_KEY")?,
+            style: .ChatCompletions,
+            key_env: "OPENCODE_API_KEY",
+            ..out
+        }
+    } else if kind == .OpenRouter {
+        let model: str = if !model_arg.is_empty() { model_arg } else { first_setting(entries, ["BLOOD_DRIVE_MODEL", "OPENROUTER_MODEL"]) ?? "" }
+        if model.is_empty() { fail BadInput { message: "set BLOOD_DRIVE_MODEL (or --model) to an OpenRouter model id" } }
+        ProviderConfig {
+            base_url: first_setting(entries, ["BLOOD_DRIVE_BASE_URL", "OPENROUTER_BASE_URL"]) ?? "https://openrouter.ai/api/v1",
+            model,
+            api_key: required_secret(entries, "OPENROUTER_API_KEY")?,
+            style: .ChatCompletions,
+            key_env: "OPENROUTER_API_KEY",
+            ..out
+        }
+    } else if kind == .DeepSeek {
+        ProviderConfig {
+            base_url: first_setting(entries, ["BLOOD_DRIVE_BASE_URL", "DEEPSEEK_BASE_URL"]) ?? "https://api.deepseek.com/v1",
+            model: if !model_arg.is_empty() { model_arg } else { first_setting(entries, ["BLOOD_DRIVE_MODEL", "DEEPSEEK_MODEL"]) ?? "deepseek-v4.1-flash" },
+            api_key: required_secret(entries, "DEEPSEEK_API_KEY")?,
+            style: .ChatCompletions,
+            key_env: "DEEPSEEK_API_KEY",
+            ..out
+        }
+    } else if kind == .Anthropic {
+        ProviderConfig {
+            base_url: first_setting(entries, ["BLOOD_DRIVE_BASE_URL", "ANTHROPIC_BASE_URL"]) ?? "https://api.anthropic.com/v1",
+            model: if !model_arg.is_empty() { model_arg } else { first_setting(entries, ["BLOOD_DRIVE_MODEL", "ANTHROPIC_MODEL"]) ?? "claude-sonnet-4-5" },
+            api_key: required_secret(entries, "ANTHROPIC_API_KEY")?,
+            style: .AnthropicMessages,
+            key_env: "ANTHROPIC_API_KEY",
+            ..out
+        }
+    } else if kind == .Gemini {
+        ProviderConfig {
+            base_url: first_setting(entries, ["BLOOD_DRIVE_BASE_URL", "GEMINI_BASE_URL"]) ?? "https://generativelanguage.googleapis.com/v1beta/openai",
+            model: if !model_arg.is_empty() { model_arg } else { first_setting(entries, ["BLOOD_DRIVE_MODEL", "GEMINI_MODEL"]) ?? "gemini-helium" },
+            api_key: required_secret(entries, "GEMINI_API_KEY")?,
+            style: .ChatCompletions,
+            key_env: "GEMINI_API_KEY",
+            ..out
+        }
+    } else if kind == .Ollama {
+        let host: str = first_setting(entries, ["OLLAMA_HOST"]) ?? "http://127.0.0.1:11434"
+        let base: str = first_setting(entries, ["BLOOD_DRIVE_BASE_URL"]) ?? "${host}/v1"
+        let model: str = if !model_arg.is_empty() { model_arg } else { first_setting(entries, ["BLOOD_DRIVE_MODEL", "OLLAMA_MODEL"]) ?? "" }
+        if model.is_empty() { fail BadInput { message: "set BLOOD_DRIVE_MODEL (or --model) to an Ollama vision model id" } }
+        ProviderConfig {
+            base_url: base,
+            model,
+            api_key: setting(entries, "OLLAMA_API_KEY") ?? "",
+            style: .ChatCompletions,
+            key_env: "OLLAMA_API_KEY",
+            ..out
+        }
+    } else if kind == .LmStudio {
+        let host: str = first_setting(entries, ["LMSTUDIO_HOST"]) ?? "http://127.0.0.1:1234"
+        let base: str = first_setting(entries, ["BLOOD_DRIVE_BASE_URL"]) ?? "${host}/v1"
+        let model: str = if !model_arg.is_empty() { model_arg } else { first_setting(entries, ["BLOOD_DRIVE_MODEL", "LMSTUDIO_MODEL"]) ?? "" }
+        if model.is_empty() { fail BadInput { message: "set BLOOD_DRIVE_MODEL (or --model) to an LM Studio vision model id" } }
+        ProviderConfig {
+            base_url: base,
+            model,
+            api_key: setting(entries, "LMSTUDIO_API_KEY") ?? "",
+            style: .ChatCompletions,
+            key_env: "LMSTUDIO_API_KEY",
+            ..out
+        }
+    } else {
+        let base: str = first_setting(entries, ["BLOOD_DRIVE_BASE_URL"]) ?? ""
+        if base.is_empty() { fail BadInput { message: "custom provider needs BLOOD_DRIVE_BASE_URL" } }
+        let model: str = if !model_arg.is_empty() { model_arg } else { first_setting(entries, ["BLOOD_DRIVE_MODEL"]) ?? "" }
+        if model.is_empty() { fail BadInput { message: "custom provider needs BLOOD_DRIVE_MODEL" } }
+        let style: ApiStyle = if !style_arg.is_empty() {
+            parse_api_style(style_arg) ?? fail BadInput { message: "unknown api style: ${style_arg}" }
+        } else if setting(entries, "BLOOD_DRIVE_API_STYLE") is .Some(s) {
+            parse_api_style(s) ?? fail BadInput { message: "unknown BLOOD_DRIVE_API_STYLE: ${s}" }
+        } else {
+            .ChatCompletions
+        }
+        ProviderConfig {
+            base_url: base,
+            model,
+            api_key: setting(entries, "BLOOD_DRIVE_API_KEY") ?? "",
+            style,
+            key_env: "BLOOD_DRIVE_API_KEY",
+            ..out
+        }
+    }
+}
+
+
+
+
+fn url_host_is_loopback(url: str) -> bool {
+    if !url.starts_with("http://") { return false }
+    let rest: str = url[7..].clone()
+    let slash: Option<u64> = try { .Some(rest.find("/")?) } catch { std.NotFound { .. } => .None }
+    let host_port: str = if slash is .Some(at) { rest[0..at].clone() } else { rest.clone() }
+    let colon: Option<u64> = try { .Some(host_port.find(":")?) } catch { std.NotFound { .. } => .None }
+    let host: str = if colon is .Some(at) { host_port[0..at].clone() } else { host_port.clone() }
+    host == "localhost" || host == "127.0.0.1" || host == "::1" || host.starts_with("127.")
+}
+
+fn trim_trailing_slashes(text: str) -> str {
+    let out: str = text.clone()
+    while out.ends_with("/") && out.len() > 1 {
+        let cut: u64 = out.len() - 1
+        out = out[0..cut].clone()
+    }
+    out
+}
+
+fn parse_f64_soft(s: str) -> Option<f64> {
+    try { Option.Some(std.num.parse_f64(s.trim())?) } catch { std.Malformed { .. } => Option.None }
+}
+
+pub fn parse_region(text: str) -> Option<Region> {
+    let t: str = text.trim()
+    // "x,y,width,height" in pixels; empty means full screen.
+    let parts: Vec<str> = t.split(",")
+    if parts.len() != 4 { return .None }
+    if parts.get_cloned(0) is .Some(xs)
+        && parts.get_cloned(1) is .Some(ys)
+        && parts.get_cloned(2) is .Some(ws)
+        && parts.get_cloned(3) is .Some(hs) {
+        if parse_f64_soft(xs) is .Some(x) && parse_f64_soft(ys) is .Some(y) && parse_f64_soft(ws) is .Some(w) && parse_f64_soft(hs) is .Some(h) {
+            if w > 0.0 && h > 0.0 {
+                return .Some(Region { x, y, width: w, height: h })
+            }
+        }
+    }
+    .None
+}
+
+fn env_u64(entries: Vec<(str, str)>, name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    if setting(entries, name) is .Some(v) {
+        try { std.num.parse_u64(v.trim())? } catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
+    } else { fallback }
+}
+
+fn env_bool(entries: Vec<(str, str)>, name: str, fallback: bool) -> bool needs { std.sys.Env } {
+    if setting(entries, name) is .Some(v) { parse_dotenv_bool(v) } else { fallback }
+}
+
+/// Load configuration from process env, then `.env` (or BLOOD_DRIVE_ENV_FILE).
+/// `provider_arg`, `model_arg`, `base_arg`, `style_arg` are CLI overrides ("" = unset).
+pub fn load_config(provider_arg: str, model_arg: str, base_arg: str, style_arg: str) -> Config needs { std.sys.Env, std.sys.Fs } fails { BadInput } {
+    let env_file: str = if std.sys.Env.var("BLOOD_DRIVE_ENV_FILE") is .Some(p) && !p.trim().is_empty() { p } else { ".env" }
+    let entries: Vec<(str, str)> = load_env_file(env_file)
+    let kind: ProviderKind = resolve_provider(entries, provider_arg)?
+    let provider: ProviderConfig = provider_defaults(kind, entries, model_arg, "", style_arg)?
+    if !base_arg.is_empty() { provider.base_url = base_arg.trim().clone() }
+    provider.base_url = trim_trailing_slashes(provider.base_url)
+    if provider.base_url.starts_with("http://") && !url_host_is_loopback(provider.base_url) {
+        fail BadInput { message: "refusing cleartext http:// for a non-loopback provider base URL; use https://" }
+    }
+    let env_style: str = if !style_arg.trim().is_empty() { style_arg.trim().clone() } else { setting_or(entries, "BLOOD_DRIVE_PROTOCOL", setting_or(entries, "BLOOD_DRIVE_API_STYLE", "")) }
+    if !env_style.is_empty() {
+        match kind {
+            .OpenAi => (),
+            .OpenAiChat => (),
+            .OpenCode => (),
+            .OpenCodeGo => (),
+            .Custom => (),
+            _ => fail BadInput { message: "BLOOD_DRIVE_PROTOCOL is not valid for ${kind.name()}" },
+        }
+        provider.style = parse_api_style(env_style) ?? fail BadInput { message: "unknown protocol: ${env_style}" }
+    }
+    let approval_text: str = setting_or(entries, "BLOOD_DRIVE_APPROVAL", "smart")
+    let approval: Approval = parse_approval(approval_text) ?? fail BadInput { message: "invalid BLOOD_DRIVE_APPROVAL: ${approval_text}" }
+    let region_text: str = setting_or(entries, "BLOOD_DRIVE_REGION", "")
+    let screen_region: Option<Region> = if region_text.is_empty() { .None } else {
+        if parse_region(region_text) is .Some(r) { .Some(r) } else { fail BadInput { message: "invalid BLOOD_DRIVE_REGION (want x,y,width,height)" } }
+    }
+    Config {
+        provider,
+        approval,
+        guide_only: env_bool(entries, "BLOOD_DRIVE_GUIDE_ONLY", false),
+        dry_run: env_bool(entries, "BLOOD_DRIVE_DRY_RUN", false),
+        max_steps: env_u64(entries, "BLOOD_DRIVE_MAX_STEPS", 12),
+        max_actions_per_step: env_u64(entries, "BLOOD_DRIVE_MAX_ACTIONS", 8),
+        settle_ms: env_u64(entries, "BLOOD_DRIVE_SETTLE_MS", 450),
+        request_timeout_ms: env_u64(entries, "BLOOD_DRIVE_REQUEST_TIMEOUT_MS", 60_000),
+        max_image_width: env_u64(entries, "BLOOD_DRIVE_MAX_IMAGE_WIDTH", 1280),
+        capture_override: setting_or(entries, "BLOOD_DRIVE_CAPTURE", ""),
+        input_override: setting_or(entries, "BLOOD_DRIVE_INPUT", ""),
+        overlay_override: setting_or(entries, "BLOOD_DRIVE_OVERLAY", ""),
+        allow_live_mcp: env_bool(entries, "BLOOD_DRIVE_MCP_ALLOW_LIVE", false),
+        screen_region: screen_region,
+        state_dir: setting_or(entries, "BLOOD_DRIVE_STATE_DIR", ".blood-drive"),
+    }
+}
+
+/// Redacted secret status for doctor output.
+pub fn redact_secret(value: str) -> str {
+    if value.is_empty() { "(none)".clone() } else { "set (${value.len()} chars)".clone() }
+}
+
+pub fn mask_base_url(url: str) -> str {
+    // Keep scheme+host+path, drop any userinfo/query that could carry a token.
+    let q: Option<u64> = try { .Some(url.find("?")?) } catch { std.NotFound { .. } => .None }
+    let no_query: str = if q is .Some(at) { url[0..at].clone() } else { url.clone() }
+    let a: Option<u64> = try { .Some(no_query.find("@")?) } catch { std.NotFound { .. } => .None }
+    if a is .Some(at) {
+        let s: Option<u64> = try { .Some(no_query.find("://")?) } catch { std.NotFound { .. } => .None }
+        let scheme_end: u64 = if s is .Some(i) { i + 3 } else { 0 }
+        "${no_query[0..scheme_end]}***${no_query[at..]}"
+    } else { no_query }
+}

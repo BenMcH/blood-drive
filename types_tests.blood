@@ -1,0 +1,118 @@
+namespace blood_drive
+
+test "normalized coordinates map to pixels" {
+    assert norm_to_px(0.0, 1920.0) == 0.0
+    assert norm_to_px(500.0, 1001.0) == 500.0
+    assert norm_to_px(1000.0, 1001.0) == 1000.0
+    assert norm_to_px(1000.0, 1920.0) == 1919.0
+    assert norm_to_px(2000.0, 1001.0) == 1000.0
+    assert px_to_norm(1919.0, 1920.0) == 1000.0
+}
+
+test "parses click actions" {
+    let v: std.json.Value = std.json.Value.parse(r#"{"name":"click","x":120,"y":450,"button":"right"}"#) ?? .Null
+    let a: Action = parse_action(v) ?? Action.Wait { ms: 0 }
+    match a {
+        .Click { x, y, button, count } => {
+            assert x == 120.0
+            assert y == 450.0
+            assert button == Button.Right
+            assert count == 1
+        },
+        _ => assert false,
+    }
+}
+
+test "parses double click and modifiers" {
+    let v: std.json.Value = std.json.Value.parse(r#"{"name":"doubleClick","x":10,"y":20}"#) ?? .Null
+    let a: Action = parse_action(v) ?? Action.Wait { ms: 0 }
+    match a {
+        .Click { count, button, .. } => {
+            assert count == 2
+            assert button == Button.Left
+        },
+        _ => assert false,
+    }
+    let k: std.json.Value = std.json.Value.parse(r#"{"name":"key","key":"c","modifiers":["ctrl","shift"]}"#) ?? .Null
+    let ka: Action = parse_action(k) ?? Action.Wait { ms: 0 }
+    match ka {
+        .Key { combo } => assert combo == "shift+ctrl+c",
+        _ => assert false,
+    }
+}
+
+test "parses drag and scroll" {
+    let d: std.json.Value = std.json.Value.parse(r#"{"name":"drag","x":0,"y":0,"x2":1000,"y2":1000,"duration_ms":500}"#) ?? .Null
+    let da: Action = parse_action(d) ?? Action.Wait { ms: 0 }
+    match da {
+        .Drag { x2, y2, duration_ms, button, .. } => {
+            assert x2 == 1000.0
+            assert y2 == 1000.0
+            assert duration_ms == 500
+            assert button == Button.Left
+        },
+        _ => assert false,
+    }
+    let s: std.json.Value = std.json.Value.parse(r#"{"name":"scroll","dy":-3}"#) ?? .Null
+    let sa: Action = parse_action(s) ?? Action.Wait { ms: 0 }
+    match sa {
+        .Scroll { dy, dx, .. } => {
+            assert dy == -3.0
+            assert dx == 0.0
+        },
+        _ => assert false,
+    }
+}
+
+test "rejects unknown action" {
+    let v: std.json.Value = std.json.Value.parse(r#"{"name":"teleport","x":1,"y":2}"#) ?? .Null
+    let failed: bool = try {
+        let _ = parse_action(v)?
+        false
+    } catch {
+        BadInput { .. } => true,
+    }
+    assert failed
+}
+
+test "rejects missing coordinates" {
+    let v: std.json.Value = std.json.Value.parse(r#"{"name":"click","x":10}"#) ?? .Null
+    let failed: bool = try {
+        let _ = parse_action(v)?
+        false
+    } catch {
+        BadInput { .. } => true,
+    }
+    assert failed
+}
+
+test "parses plan and encodes actions" {
+    let v: std.json.Value = std.json.Value.parse(r#"{"say":"ok","actions":[{"name":"move","x":1,"y":2},{"name":"type","text":"hello \"blood\""},{"name":"wait","ms":80}]}"#) ?? .Null
+    let actions: Vec<Action> = parse_plan(v) ?? []
+    assert actions.len() == 3
+    assert describe_action(actions.get_cloned(0) ?? Action.Wait { ms: 0 }) == "move(1,2)"
+    let encoded: str = actions_to_json(actions)
+    let again: std.json.Value = std.json.Value.parse(encoded) ?? .Null
+    let back: Vec<Action> = parse_actions(again) ?? []
+    assert back.len() == 3
+    match (back.get_cloned(1) ?? Action.Wait { ms: 0 }) {
+        .TypeText { text } => assert text == "hello \"blood\"",
+        _ => assert false,
+    }
+}
+
+test "done plan fallback" {
+    let v: std.json.Value = std.json.Value.parse(r#"{"say":"finished"}"#) ?? .Null
+    let actions: Vec<Action> = parse_plan(v) ?? []
+    assert actions.len() == 1
+    match (actions.get_cloned(0) ?? Action.Clear) {
+        .Done { text } => assert text == "finished",
+        _ => assert false,
+    }
+}
+
+test "dangerous keys are flagged" {
+    assert is_destructive_key("ctrl+Delete")
+    assert is_destructive_key("alt+f4")
+    assert !is_destructive_key("ctrl+c")
+}

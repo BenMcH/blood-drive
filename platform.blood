@@ -1,0 +1,209 @@
+namespace blood_drive
+
+/// An operational error for desktop capture/input/overlay.
+pub struct ToolError {
+    pub message: str,
+}
+
+pub fn tool_error(message: str) -> ToolError {
+    ToolError { message: message.clone() }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlatformKind {
+    Linux,
+    Macos,
+    Fake,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SessionKind {
+    Wayland,
+    X11,
+    Headless,
+    Macos,
+    Fake,
+}
+
+pub struct PlatformInfo {
+    pub kind: PlatformKind,
+    pub session_kind: SessionKind,
+    pub desktop: str,
+    pub tools: Vec<str>,
+    pub wayland_display: str,
+    pub x11_display: str,
+    pub has_dbus: bool,
+    pub has_uinput: bool,
+    pub capture_backend: str,
+    pub input_backend: str,
+    pub overlay_backend: str,
+    pub notes: Vec<str>,
+}
+
+fn exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn find_tool(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path_var: str = std.sys.Env.var("PATH") ?? ""
+    if path_var.is_empty() || name.is_empty() { return .None }
+    for dir in path_var.split(":") {
+        if dir.is_empty() { continue }
+        let candidate: str = if dir.ends_with("/") { "${dir}${name}" } else { "${dir}/${name}" }
+        if exists_quiet(candidate) { return .Some(candidate) }
+    }
+    .None
+}
+
+pub fn has_tool(tools: Vec<str>, name: str) -> bool {
+    for i in 0..tools.len() {
+        if tools.get_cloned(i) is .Some(t) && t == name { return true }
+    }
+    false
+}
+
+pub fn find_tool_in(tools: Vec<str>, wants: Vec<str>) -> Option<str> {
+    for i in 0..wants.len() {
+        if wants.get_cloned(i) is .Some(name) && has_tool(tools, name) { return .Some(name) }
+    }
+    .None
+}
+
+fn collect_tools() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    for name in ["grim", "gnome-screenshot", "spectacle", "import", "ffmpeg", "wl-copy", "wl-paste", "xclip", "xdotool", "ydotool", "wtype", "dotool", "swaymsg", "hyprctl", "gdbus", "busctl", "python3", "gst-launch-1.0", "wlrctl", "kdotool", "qdbus"] {
+        if find_tool(name) is .Some(_) { out.push(name.clone()) }
+    }
+    out
+}
+
+fn pick_capture(kind: PlatformKind, session_kind: SessionKind, tools: Vec<str>, override: str) -> str {
+    if !override.is_empty() && override != "auto" { return override.clone() }
+    if kind == .Fake { return "fake".clone() }
+    if kind == .Macos { return "macos-screencapture".clone() }
+    if session_kind == .Wayland {
+        if has_tool(tools, "grim") { return "grim".clone() }
+        if has_tool(tools, "gnome-screenshot") { return "gnome-screenshot".clone() }
+        if has_tool(tools, "spectacle") { return "spectacle".clone() }
+        if has_tool(tools, "python3") { return "portal-screenshot".clone() }
+        if has_tool(tools, "import") { return "x11-import".clone() }
+        return "none".clone()
+    }
+    if session_kind == .X11 {
+        if has_tool(tools, "import") { return "x11-import".clone() }
+        if has_tool(tools, "ffmpeg") { return "ffmpeg-x11grab".clone() }
+        if has_tool(tools, "gnome-screenshot") { return "gnome-screenshot".clone() }
+        if has_tool(tools, "spectacle") { return "spectacle".clone() }
+        if has_tool(tools, "python3") { return "portal-screenshot".clone() }
+        return "none".clone()
+    }
+    "none".clone()
+}
+
+fn pick_input(kind: PlatformKind, session_kind: SessionKind, tools: Vec<str>, has_uinput: bool, has_dbus: bool, override: str) -> str {
+    if !override.is_empty() && override != "auto" { return override.clone() }
+    if kind == .Fake { return "fake".clone() }
+    if kind == .Macos { return "macos-cgevent".clone() }
+    if session_kind == .X11 {
+        if has_tool(tools, "xdotool") { return "xdotool".clone() }
+        return "xtest".clone()
+    }
+    if session_kind == .Wayland {
+        if has_tool(tools, "ydotool") { return "ydotool".clone() }
+        if has_tool(tools, "dotool") { return "dotool".clone() }
+        if has_uinput { return "uinput".clone() }
+        if has_tool(tools, "python3") && has_dbus { return "portal".clone() }
+        if has_tool(tools, "xdotool") { return "xdotool".clone() }
+        return "none".clone()
+    }
+    "none".clone()
+}
+
+fn pick_overlay(kind: PlatformKind, session_kind: SessionKind, desktop: str, override: str) -> str {
+    if !override.is_empty() && override != "auto" { return override.clone() }
+    if kind == .Fake { return "fake".clone() }
+    if kind == .Macos { return "macos".clone() }
+    if session_kind == .X11 { return "x11".clone() }
+    if session_kind == .Wayland {
+        if desktop.contains("sway") || desktop.contains("hypr") || desktop.contains("wlroots") || desktop.contains("river") || desktop.contains("kde") || desktop.contains("plasma") {
+            return "layer-shell".clone()
+        }
+        return "none".clone()
+    }
+    "none".clone()
+}
+
+/// Probe the current environment without capturing the screen or injecting input.
+pub fn detect_platform(capture_override: str, input_override: str, overlay_override: str) -> PlatformInfo needs { std.sys.Env, std.sys.Fs } {
+    let forced: str = std.sys.Env.var("BLOOD_DRIVE_PLATFORM") ?? ""
+    let kind: PlatformKind = if std.text.lower(forced.trim()) == "fake" { .Fake } else if std.os.macos() { .Macos } else { .Linux }
+    let wayland_display: str = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
+    let x11_display: str = std.sys.Env.var("DISPLAY") ?? ""
+    let session_type: str = std.text.lower((std.sys.Env.var("XDG_SESSION_TYPE") ?? "").trim())
+    let desktop: str = std.text.lower((std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "").trim())
+    let session_kind: SessionKind = if kind == .Fake {
+        .Fake
+    } else if kind == .Macos {
+        .Macos
+    } else if !wayland_display.is_empty() || session_type == "wayland" {
+        .Wayland
+    } else if !x11_display.is_empty() || session_type == "x11" {
+        .X11
+    } else {
+        .Headless
+    }
+    let tools: Vec<str> = if kind == .Fake { [] } else { collect_tools() }
+    let dbus_addr: str = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? ""
+    let xdg_runtime: str = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let dbus_socket: str = if xdg_runtime.is_empty() { "" } else { "${xdg_runtime}/bus" }
+    let has_dbus: bool = !dbus_addr.is_empty() || (!dbus_socket.is_empty() && exists_quiet(dbus_socket))
+    let has_uinput: bool = kind == .Linux && exists_quiet("/dev/uinput")
+    let capture_backend: str = pick_capture(kind, session_kind, tools, capture_override)
+    let input_backend: str = pick_input(kind, session_kind, tools, has_uinput, has_dbus, input_override)
+    let overlay_backend: str = pick_overlay(kind, session_kind, desktop, overlay_override)
+    let notes: Vec<str> = []
+    PlatformInfo {
+        kind,
+        session_kind,
+        desktop,
+        tools,
+        wayland_display,
+        x11_display,
+        has_dbus,
+        has_uinput,
+        capture_backend,
+        input_backend,
+        overlay_backend,
+        notes,
+    }
+}
+
+pub fn PlatformInfo.session_name(info: PlatformInfo) -> str {
+    match info.session_kind {
+        .Wayland => "wayland",
+        .X11 => "x11",
+        .Headless => "headless",
+        .Macos => "macos",
+        .Fake => "fake",
+    }
+}
+
+pub fn PlatformInfo.kind_name(info: PlatformInfo) -> str {
+    match info.kind {
+        .Linux => "linux",
+        .Macos => "macos",
+        .Fake => "fake",
+    }
+}
+
+pub fn PlatformInfo.tools_text(info: PlatformInfo) -> str {
+    if info.tools.is_empty() { return "(none)".clone() }
+    let out: str = ""
+    for i in 0..info.tools.len() {
+        if info.tools.get_cloned(i) is .Some(t) {
+            if i > 0 { out.push(" ") }
+            out.push(t)
+        }
+    }
+    out
+}

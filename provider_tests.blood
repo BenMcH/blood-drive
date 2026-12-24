@@ -1,0 +1,126 @@
+namespace blood_drive
+
+fn test_cfg() -> Config {
+    Config {
+        provider: ProviderConfig {
+            kind: .Custom,
+            name: "custom",
+            base_url: "http://127.0.0.1/v1",
+            model: "mock",
+            api_key: "secret",
+            style: .ChatCompletions,
+            key_env: "BLOOD_DRIVE_API_KEY",
+        },
+        approval: .Smart,
+        guide_only: false,
+        dry_run: false,
+        max_steps: 3,
+        max_actions_per_step: 4,
+        settle_ms: 100,
+        request_timeout_ms: 5000,
+        max_image_width: 1280,
+        capture_override: "",
+        input_override: "",
+        overlay_override: "",
+        allow_live_mcp: false,
+        screen_region: .None,
+        state_dir: ".blood-drive",
+    }
+}
+
+fn pj(v: std.json.Value, k: str) -> std.json.Value {
+    if v.get_view(k) is .Some(x) { x.to_owned() } else { .Null }
+}
+fn pjstr(v: std.json.Value, k: str) -> str {
+    if v.get_view(k) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+fn pji(v: std.json.Value, i: u64) -> std.json.Value {
+    if v.at_view(i) is .Some(x) { x.to_owned() } else { .Null }
+}
+
+test "extract json object handles fences and prose" {
+    assert extract_json_object("```json\n{\"a\":1}\n```") == .Some("{\"a\":1}")
+    assert extract_json_object("here you go: {\"actions\":[]} done") == .Some("{\"actions\":[]}")
+    assert extract_json_object("no json here") is .None
+    assert extract_json_object("") is .None
+}
+
+test "parse reply accepts chat content" {
+    let (actions, summary) = parse_reply("```json\n{\"summary\":\"go\",\"actions\":[{\"name\":\"click\",\"x\":10,\"y\":20},{\"name\":\"done\",\"text\":\"ok\"}]}\n```") ?? ([], "")
+    assert summary == "go"
+    assert actions.len() == 2
+    assert describe_action(actions.get_cloned(0) ?? Action.Clear) == "click(10,20 left)"
+}
+
+test "parse reply rejects bad json and bad plans" {
+    let bad: bool = try {
+        let _ = parse_reply("not json")?
+        false
+    } catch { ProviderError { .. } => true }
+    assert bad
+    let bad2: bool = try {
+        let _ = parse_reply("{\"summary\":\"x\"}")?
+        false
+    } catch { ProviderError { .. } => true }
+    assert bad2
+    let bad3: bool = try {
+        let _ = parse_reply("{\"actions\":[{\"name\":\"fly\"}]}")?
+        false
+    } catch { ProviderError { .. } => true }
+    assert bad3
+}
+
+test "provider request bodies carry the screenshot" {
+    let img: str = "data:image/png;base64,AAAA"
+    let chat: std.json.Value = std.json.Value.parse(chat_body("m1", "sys", "user", img)) ?? .Null
+    assert pjstr(chat, "model") == "m1"
+    let msgs: std.json.Value = pj(chat, "messages")
+    assert msgs.len() == 2
+    assert pjstr(pji(msgs, 0), "role") == "system"
+    let content: std.json.Value = pj(pji(msgs, 1), "content")
+    assert pjstr(pj(pji(content, 1), "image_url"), "url") == img
+    let resp: std.json.Value = std.json.Value.parse(responses_body("m2", "sys", "user", img)) ?? .Null
+    assert pjstr(resp, "instructions") == "sys"
+    let input: std.json.Value = pj(resp, "input")
+    let first: std.json.Value = pji(input, 0)
+    let parts: std.json.Value = pj(first, "content")
+    let img_part: std.json.Value = pji(parts, 1)
+    assert pjstr(img_part, "type") == "input_image"
+    assert pjstr(img_part, "image_url") == img
+    let ant: std.json.Value = std.json.Value.parse(anthropic_body("m3", "sys", "user", "AAAA")) ?? .Null
+    assert pjstr(ant, "system") == "sys"
+    let am: std.json.Value = pj(ant, "messages")
+    let am0: std.json.Value = pji(am, 0)
+    let ac_arr: std.json.Value = pj(am0, "content")
+    let ac: std.json.Value = pji(ac_arr, 0)
+    assert pjstr(pj(ac, "source"), "data") == "AAAA"
+}
+
+test "context trims history to last twelve and includes goal" {
+    let cfg: Config = test_cfg()
+    let h: Vec<str> = []
+    for i in 0..15 { h.push("line ${i}") }
+    let ctx: str = build_context("open settings", 4, cfg, Region { x: 0.0, y: 0.0, width: 1280.0, height: 720.0 }, h, "executed")
+    let v: std.json.Value = std.json.Value.parse(ctx) ?? .Null
+    assert pjstr(v, "goal") == "open settings"
+    let recent: std.json.Value = pj(v, "recent_actions")
+    assert recent.len() == 12
+    if pji(recent, 0).as_str() is .Some(s) { assert s == "line 3" } else { assert false }
+    assert pjstr(pj(v, "screen"), "coordinate_space") == "norm1000"
+}
+
+test "overlay commands are formed from annotations" {
+    assert overlay_command(Action.Mark { x: 500.0, y: 250.0, label: "target", color: "blue".clone() }) == .Some("mark 500 250 blue target\n")
+    assert overlay_command(Action.Arrow { x: 10.0, y: 20.0, x2: 30.0, y2: 40.0 }) == .Some("arrow 10 20 30 40 blue\n")
+    let pts: Vec<(f64, f64)> = [(1.0, 2.0), (3.0, 4.0)]
+    assert overlay_command(Action.Draw { points: pts, color: "red".clone() }) == .Some("draw red 1 2 3 4\n")
+    assert overlay_command(Action.Clear) == .Some("clear\n")
+    assert overlay_command(Action.Wait { ms: 10 }) is .None
+}
+
+test "loopback url validation" {
+    assert url_host_is_loopback("http://127.0.0.1:8080/v1")
+    assert url_host_is_loopback("http://localhost/v1")
+    assert !url_host_is_loopback("http://example.com/v1")
+    assert !url_host_is_loopback("https://example.com/v1")
+}

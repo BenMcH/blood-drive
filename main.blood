@@ -1,0 +1,295 @@
+namespace blood_drive
+
+fn out(s: str) -> () needs { std.sys.Stdio } {
+    let ok: bool = try { std.sys.Stdio.write_out_or_broken_pipe(s)? } catch { std.sys.IoError { .. } => false }
+    let _ = ok
+}
+
+fn outln(s: str) -> () needs { std.sys.Stdio } {
+    out("${s}\n")
+}
+
+fn errln(s: str) -> () needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) && !v.trim().is_empty() { v.trim().clone() } else { fallback.clone() }
+}
+
+fn env_flag(name: str) -> bool needs { std.sys.Env } {
+    let v: str = std.text.lower(env_or(name, "0"))
+    v == "1" || v == "true" || v == "yes" || v == "on"
+}
+
+fn usage_text() -> str {
+    "blood-drive 0.1.0 — Skydive-style desktop agent (bring your own model tokens)\n\nusage: blood-drive <command> [options]\n\n  agent <goal> [options]            capture -> model -> desktop loop\n      --provider NAME               openai|openai-chat|opencode|opencode-go|openrouter|\n                                    deepseek|anthropic|gemini|ollama|lmstudio|custom\n      --model ID                    model id (or BLOOD_DRIVE_MODEL)\n      --base-url URL                override the provider base URL\n      --protocol STYLE              responses|chat|anthropic (custom endpoints)\n      --max-steps N                 default 12\n      --approval MODE               ask|smart|auto (default smart)\n      --dry-run                     plan only, never inject input\n      --once                        one planning step only\n      --guide-only                  only draw annotations; never inject input\n\n  mcp [--allow-live]                MCP stdio server (newline-delimited JSON-RPC)\n  doctor [--json]                   read-only environment and config check\n  observe [--out PATH]              capture a PNG screenshot\n  move X Y | click X Y | drag X1 Y1 X2 Y2 | scroll DX DY\n  type TEXT | key COMBO             inject a single direct action (pixel coords)\n  act --actions JSON [--live]       validate or execute MCP-style pixel actions\n  annotate --actions JSON           draw annotations (mark/arrow/draw/clear)\n  --help, --version\n\nProviders are configured with .env or process environment:\n  OPENAI_API_KEY, OPENCODE_API_KEY, OPENROUTER_API_KEY, DEEPSEEK_API_KEY,\n  ANTHROPIC_API_KEY, GEMINI_API_KEY, BLOOD_DRIVE_API_KEY + BLOOD_DRIVE_BASE_URL\n  BLOOD_DRIVE_PROVIDER, BLOOD_DRIVE_MODEL, BLOOD_DRIVE_APPROVAL, BLOOD_DRIVE_REGION\n  BLOOD_DRIVE_GUIDE_ONLY, BLOOD_DRIVE_DRY_RUN, BLOOD_DRIVE_APPROVAL\n"
+}
+
+fn config_summary() -> str needs { std.sys.Env, std.sys.Fs } {
+    let summary: str = try { status_redacted_provider(load_config("", "", "", "")?) } catch { BadInput { message } => "unconfigured (${message})" }
+    summary
+}
+
+fn region_from_env() -> Option<Region> needs { std.sys.Env } {
+    let text: str = std.sys.Env.var("BLOOD_DRIVE_REGION") ?? ""
+    if text.trim().is_empty() { .None } else { parse_region(text) }
+}
+
+fn detection_driver(allow_live: bool, dry_run: bool) -> Driver needs { std.sys.Env, std.sys.Fs } {
+    let capture: str = env_or("BLOOD_DRIVE_CAPTURE", "")
+    let input: str = env_or("BLOOD_DRIVE_INPUT", "")
+    let overlay: str = env_or("BLOOD_DRIVE_OVERLAY", "")
+    let guide_only: bool = env_flag("BLOOD_DRIVE_GUIDE_ONLY")
+    driver_new(allow_live, guide_only, dry_run, region_from_env(), capture, input, overlay, config_summary())
+}
+
+fn cmd_doctor(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let json: bool = false
+    let i: u64 = start
+    while i < args.len() {
+        let a: str = args.get_cloned(i) ?? ""
+        if a == "--json" { json = true } else if a == "--help" || a == "-h" { outln("usage: blood-drive doctor [--json]"); return 0 } else { errln("unknown doctor option: ${a}"); return 2 }
+        i += 1
+    }
+    let d: Driver = detection_driver(false, true)
+    if json {
+        outln(d.status_json())
+    } else {
+        outln("blood-drive ${VERSION}")
+        outln("platform: ${d.info.kind_name()} (${d.info.session_name()}) desktop=${d.info.desktop}")
+        outln("capture backend: ${d.info.capture_backend}")
+        outln("input backend: ${d.info.input_backend}")
+        outln("overlay backend: ${d.info.overlay_backend}")
+        outln("dbus: ${d.info.has_dbus}  uinput: ${d.info.has_uinput}")
+        outln("tools: ${d.info.tools_text()}")
+        outln("provider: ${d.provider_line}")
+        outln("live-allowed: ${d.allow_live}  guide-only: ${d.guide_only}")
+    }
+    0
+}
+
+fn cmd_observe(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let out_path: str = ""
+    let i: u64 = start
+    while i < args.len() {
+        let a: str = args.get_cloned(i) ?? ""
+        if a == "--out" || a == "-o" {
+            i += 1
+            out_path = args.get_cloned(i) ?? ""
+        } else if a == "--help" || a == "-h" {
+            outln("usage: blood-drive observe [--out PATH]")
+            return 0
+        } else {
+            errln("unknown observe option: ${a}")
+            return 2
+        }
+        i += 1
+    }
+    let d: Driver = detection_driver(false, true)
+    let obs: Observation = try { d.observe()? } catch { ToolError { message } => { errln("observe failed: ${message}"); return 1 } }
+    if !out_path.is_empty() {
+        let _ = try { std.sys.Fs.write(out_path, obs.png)? } catch { std.sys.IoError { .. } => { errln("could not write ${out_path}"); return 1 } }
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("width", obs.width)
+    w.field_u64("height", obs.height)
+    w.field_str("backend", obs.backend)
+    w.field_str("png_base64", base64_png(obs.png))
+    w.end_object()
+    outln(w.finish())
+    0
+}
+
+fn run_cli_action(mut d: Driver, pixel_action: Action) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, LinuxInput } {
+    if d.guide_only && is_input_action(pixel_action) {
+        errln("guide-only mode rejects input actions")
+        return 1
+    }
+    let res: Option<str> = try {
+        d.ensure_view()?
+        let a: Action = action_from_pixels(pixel_action, d.view)
+        d.apply(a)?
+        Option.None
+    } catch { ToolError { message } => Option.Some(message) }
+    if res is .Some(message) {
+        errln("action failed: ${message}")
+        return 1
+    }
+    0
+}
+
+fn parse_num(s: str) -> Option<f64> {
+    try { Option.Some(std.num.parse_f64(s.trim())?) } catch { std.Malformed { .. } => Option.None }
+}
+
+fn need_num(args: Vec<str>, i: u64, label: str) -> Option<f64> {
+    if i >= args.len() { return .None }
+    if args.get_cloned(i) is .Some(s) { parse_num(s) } else { .None }
+}
+
+fn cmd_direct(mut d: Driver, action: Action) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, LinuxInput } {
+    run_cli_action(mut d, action)
+}
+
+fn cmd_act_json(args: Vec<str>, start: u64, annotations_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, LinuxInput } {
+    let json_text: str = ""
+    let live: bool = false
+    let i: u64 = start
+    while i < args.len() {
+        let a: str = args.get_cloned(i) ?? ""
+        if a == "--actions" {
+            i += 1
+            json_text = args.get_cloned(i) ?? ""
+        } else if a == "--live" {
+            live = true
+        } else if a == "--help" || a == "-h" {
+            outln("usage: blood-drive act --actions JSON [--live]")
+            return 0
+        } else {
+            errln("unknown option: ${a}")
+            return 2
+        }
+        i += 1
+    }
+    if json_text.is_empty() { errln("--actions JSON is required"); return 2 }
+    let val: std.json.Value = try { std.json.Value.parse(json_text)? } catch { std.json.Bad { .. } => { errln("invalid JSON"); return 2 } }
+    let parsed: Vec<Action> = try { parse_actions(val)? } catch { BadInput { message } => { errln("invalid actions: ${message}"); return 2 } }
+    if parsed.is_empty() { errln("actions must not be empty"); return 2 }
+    if annotations_only {
+        for a in parsed {
+            match a {
+                .Mark { .. } => (),
+                .Arrow { .. } => (),
+                .Draw { .. } => (),
+                .Clear => (),
+                _ => { errln("annotate accepts only mark, arrow, draw and clear"); return 2 },
+            }
+        }
+    }
+    let d: Driver = detection_driver(true, false)
+    if d.guide_only && !annotations_only {
+        for a in parsed { if is_input_action(a) { errln("guide-only mode rejects input actions"); return 1 } }
+    }
+    if !live && !annotations_only {
+        outln("dry-run: ${describe_actions(parsed)}")
+        return 0
+    }
+    let res: Option<str> = try {
+        d.ensure_view()?
+        let converted: Vec<Action> = actions_from_pixels(parsed, d.view)
+        if annotations_only {
+            d.annotate(converted)?
+        } else {
+            for a in converted {
+                d.apply(a)?
+            }
+        }
+        Option.None
+    } catch { ToolError { message } => Option.Some(message) }
+    if res is .Some(message) {
+        errln("action failed: ${message}")
+        return 1
+    }
+    0
+}
+
+fn cmd_mcp(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, LinuxInput } {
+    let allow_live: bool = env_flag("BLOOD_DRIVE_MCP_ALLOW_LIVE")
+    let i: u64 = start
+    while i < args.len() {
+        let a: str = args.get_cloned(i) ?? ""
+        if a == "--allow-live" { allow_live = true } else if a == "--help" || a == "-h" { outln("usage: blood-drive mcp [--allow-live]"); return 0 } else { errln("unknown mcp option: ${a}"); return 2 }
+        i += 1
+    }
+    let d: Driver = detection_driver(allow_live, false)
+    run_stdio_mcp(mut d)
+}
+
+fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, http.Client, LinuxInput } {
+    let args: Vec<str> = std.os.args()
+    if args.len() < 1 {
+        out(usage_text())
+        return 0
+    }
+    let cmd: str = args.get_cloned(0) ?? ""
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        out(usage_text())
+        return 0
+    }
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        outln("blood-drive ${VERSION}")
+        return 0
+    }
+    if cmd == "doctor" { return cmd_doctor(args, 1) }
+    if cmd == "mcp" { return cmd_mcp(args, 1) }
+    if cmd == "observe" || cmd == "screenshot" { return cmd_observe(args, 1) }
+    if cmd == "act" { return cmd_act_json(args, 1, false) }
+    if cmd == "annotate" { return cmd_act_json(args, 1, true) }
+    if cmd == "agent" {
+        return agent_cli(args, 1)
+    }
+    let d: Driver = detection_driver(true, false)
+    if cmd == "move" || cmd == "mousemove" {
+        if args.len() < 3 { errln("usage: blood-drive move X Y"); return 2 }
+        let x: f64 = need_num(args, 1, "X") ?? { errln("invalid X"); return 2 }
+        let y: f64 = need_num(args, 2, "Y") ?? { errln("invalid Y"); return 2 }
+        return cmd_direct(mut d, Action.Move { x, y })
+    }
+    if cmd == "click" {
+        if args.len() < 3 { errln("usage: blood-drive click X Y [--right|--middle] [--count N]"); return 2 }
+        let x: f64 = need_num(args, 1, "X") ?? { errln("invalid X"); return 2 }
+        let y: f64 = need_num(args, 2, "Y") ?? { errln("invalid Y"); return 2 }
+        let button: Button = .Left
+        let count: u64 = 1
+        let k: u64 = 3
+        while k < args.len() {
+            let opt: str = args.get_cloned(k) ?? ""
+            if opt == "--right" { button = .Right } else if opt == "--middle" { button = .Middle } else if opt == "--count" { k += 1; count = std.num.parse_u64(args.get_cloned(k) ?? "1") ?? 1 }
+            k += 1
+        }
+        return cmd_direct(mut d, Action.Click { x, y, button, count })
+    }
+    if cmd == "drag" {
+        if args.len() < 5 { errln("usage: blood-drive drag X1 Y1 X2 Y2"); return 2 }
+        let x: f64 = need_num(args, 1, "X1") ?? { errln("invalid X1"); return 2 }
+        let y: f64 = need_num(args, 2, "Y1") ?? { errln("invalid Y1"); return 2 }
+        let x2: f64 = need_num(args, 3, "X2") ?? { errln("invalid X2"); return 2 }
+        let y2: f64 = need_num(args, 4, "Y2") ?? { errln("invalid Y2"); return 2 }
+        return cmd_direct(mut d, Action.Drag { x, y, x2, y2, button: .Left, duration_ms: 350 })
+    }
+    if cmd == "scroll" {
+        if args.len() < 3 { errln("usage: blood-drive scroll DX DY"); return 2 }
+        let dx: f64 = need_num(args, 1, "DX") ?? { errln("invalid DX"); return 2 }
+        let dy: f64 = need_num(args, 2, "DY") ?? { errln("invalid DY"); return 2 }
+        return cmd_direct(mut d, Action.Scroll { x: .None, y: .None, dx, dy })
+    }
+    if cmd == "type" || cmd == "type-text" {
+        if args.len() < 2 { errln("usage: blood-drive type TEXT"); return 2 }
+        let text: str = args.get_cloned(1) ?? ""
+        return cmd_direct(mut d, Action.TypeText { text })
+    }
+    if cmd == "key" {
+        if args.len() < 2 { errln("usage: blood-drive key COMBO"); return 2 }
+        let combo: str = args.get_cloned(1) ?? ""
+        return cmd_direct(mut d, Action.Key { combo })
+    }
+    errln("unknown command: ${cmd}")
+    out(usage_text())
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            provide { http.DnsLookup } {
+                provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                    provide { LinuxInput } {
+                        run_cli()
+                    }
+                }
+            }
+        }
+    }
+}

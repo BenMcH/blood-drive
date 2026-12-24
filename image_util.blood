@@ -1,0 +1,59 @@
+namespace blood_drive
+
+@derive(Copy, Show)
+pub struct PngInfo {
+    pub width: u64,
+    pub height: u64,
+}
+
+fn be_u32(bytes: [u8], at: u64) -> u64 {
+    (bytes[at].to_u64() << 24)
+        | (bytes[at + 1].to_u64() << 16)
+        | (bytes[at + 2].to_u64() << 8)
+        | bytes[at + 3].to_u64()
+}
+
+// Little helper: read PNG IHDR width/height from a complete PNG stream.
+pub fn png_dimensions(bytes: [u8]) -> Option<PngInfo> {
+    if bytes.len() < 24 { return .None }
+    if bytes[0] != 137u8 || bytes[1] != 80u8 || bytes[2] != 78u8 || bytes[3] != 71u8 { return .None }
+    if bytes[4] != 13u8 || bytes[5] != 10u8 || bytes[6] != 26u8 || bytes[7] != 10u8 { return .None }
+    if bytes[12] != 73u8 || bytes[13] != 72u8 || bytes[14] != 68u8 || bytes[15] != 82u8 { return .None }
+    let w: u64 = be_u32(bytes, 16)
+    let h: u64 = be_u32(bytes, 20)
+    if w == 0 || h == 0 { return .None }
+    .Some(PngInfo { width: w, height: h })
+}
+
+pub fn png_dimensions_or(bytes: [u8], fallback_w: u64, fallback_h: u64) -> PngInfo {
+    if png_dimensions(bytes) is .Some(info) { info } else { PngInfo { width: fallback_w, height: fallback_h } }
+}
+
+pub fn png_data_url(bytes: [u8]) -> str {
+    let encoded: str = std.enc.base64_str(bytes, .Standard)
+    "data:image/png;base64,${encoded}"
+}
+
+pub fn base64_png(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .Standard)
+}
+
+priv fn decode_base64(text: str) -> Vec<u8> fails { std.Malformed } {
+    std.enc.base64_decode_vec(text, .Standard)?
+}
+
+/// A minimal valid 1x1 transparent PNG for fake backends and tests.
+pub fn tiny_png() -> Vec<u8> {
+    let decoded: Vec<u8> = std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABpfZFQAAAAABJRU5ErkJggg==", .Standard) ?? []
+    decoded
+}
+
+/// Decode a `data:image/...;base64,...` URL into raw bytes.
+pub fn decode_image_data_url(url: str) -> Vec<u8> fails { BadInput } {
+    let marker: str = ";base64,"
+    let at: u64 = try { url.find(marker)? } catch { std.NotFound { .. } => fail BadInput { message: "image_url must be a base64 data URL" } }
+    if !url.starts_with("data:image/") { fail BadInput { message: "image_url must start with data:image/" } }
+    let payload: str = url[at + marker.len()..].trim().clone()
+    let bytes: Vec<u8> = try { std.enc.base64_decode_vec(payload, .Standard)? } catch { std.Malformed { .. } => fail BadInput { message: "image_url has invalid base64" } }
+    bytes
+}
