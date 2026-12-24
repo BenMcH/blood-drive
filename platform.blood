@@ -122,7 +122,7 @@ fn pick_input(kind: PlatformKind, session_kind: SessionKind, tools: Vec<str>, ha
 fn pick_overlay(kind: PlatformKind, session_kind: SessionKind, desktop: str, override: str) -> str {
     if !override.is_empty() && override != "auto" { return override.clone() }
     if kind == .Fake { return "fake".clone() }
-    if kind == .Macos { return "macos".clone() }
+    if kind == .Macos { return "macos-overlay".clone() }
     if session_kind == .X11 { return "x11".clone() }
     if session_kind == .Wayland {
         if desktop.contains("sway") || desktop.contains("hypr") || desktop.contains("wlroots") || desktop.contains("river") || desktop.contains("kde") || desktop.contains("plasma") {

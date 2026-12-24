@@ -1,0 +1,233 @@
+namespace blood_drive
+
+// macOS desktop backend: `screencapture` CLI capture, CoreGraphics event helper
+// input, AppKit click-through overlay helper and an optional Accessibility tree
+// dump helper. Commands are invoked directly (never through a shell) and never
+// carry provider keys on argv. The native helpers live under helpers/macos/.
+
+const MACOS_SCREENCAPTURE: str = "/usr/sbin/screencapture"
+
+fn macos_short_err(text: str) -> str {
+    let t: str = text.trim().clone()
+    if t.len() > 200 { t[0..t.floor_char_boundary(200)].clone() } else { t.clone() }
+}
+
+fn macos_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+fn macos_env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) && !v.trim().is_empty() { v.trim().clone() } else { fallback.clone() }
+}
+
+pub fn macos_input_helper_path() -> str needs { std.sys.Env } {
+    macos_env_or("BLOOD_DRIVE_MACOS_HELPER", "helpers/macos/bd-macos-input")
+}
+
+pub fn macos_overlay_helper_path() -> str needs { std.sys.Env } {
+    macos_env_or("BLOOD_DRIVE_MACOS_OVERLAY_HELPER", "helpers/macos/bd-macos-overlay")
+}
+
+fn macos_temp_png_path() -> str needs { std.sys.Clock } {
+    "/tmp/blood-drive-macos-${std.sys.Clock.now()}.png"
+}
+
+fn macos_run_argv(argv: Vec<str>, timeout_ns: u64, limit: u64) -> std.sys.BytesOutput needs { std.sys.Process } fails { ToolError } {
+    if argv.is_empty() { fail tool_error("empty command") }
+    let program: str = argv.get_cloned(0) ?? ""
+    let cmd: std.sys.Command = std.sys.command(program.clone())
+    for i in 1..argv.len() {
+        if argv.get_cloned(i) is .Some(a) { std.sys.arg(mut cmd, a) }
+    }
+    std.sys.timeout(mut cmd, timeout_ns)
+    let out: std.sys.BytesOutput = try { std.sys.run_bytes(cmd, limit)? } catch { std.sys.IoError { .. } => fail tool_error("could not run ${program}") }
+    match out.status {
+        .Code { code } => if code != 0 {
+            let err_text: str = try { std.text.from_utf8(out.stderr.clone())? } catch { std.Malformed { .. } => "(non-UTF-8 stderr)" }
+            let detail: str = macos_short_err(err_text)
+            if detail.is_empty() {
+                fail tool_error("${program} exited with status ${code}")
+            } else {
+                fail tool_error("${program} exited with status ${code}: ${detail}")
+            }
+        },
+        .Signal { number } => fail tool_error("${program} was killed by signal ${number}"),
+        .Unknown => fail tool_error("${program} did not exit normally"),
+    }
+    if out.truncated { fail tool_error("${program} output exceeded ${limit} bytes") }
+    out
+}
+
+fn macos_run_ok(argv: Vec<str>, timeout_ns: u64) needs { std.sys.Process } fails { ToolError } {
+    let _ = macos_run_argv(argv, timeout_ns, 1_048_576u64)?
+    ()
+}
+
+fn macos_capture_error_text(detail: str) -> str {
+    let d: str = detail.trim().clone()
+    if d.is_empty() {
+        "screencapture failed; grant Screen Recording permission in System Settings -> Privacy & Security -> Screen Recording (and relaunch the terminal or app)"
+    } else {
+        "screencapture failed (${d}); grant Screen Recording permission in System Settings -> Privacy & Security -> Screen Recording (and relaunch the terminal or app)"
+    }
+}
+
+/// Build the full `screencapture` argv for a full-screen or region capture.
+/// `screencapture -R x,y,w,h` uses screen points in the global display layout.
+pub fn macos_capture_argv(crop: Option<Region>, path: str) -> Vec<str> {
+    let argv: Vec<str> = [MACOS_SCREENCAPTURE, "-x".clone(), "-t".clone(), "png".clone()]
+    if crop is .Some(r) {
+        argv.push("-R".clone())
+        argv.push("${r.x.round().to_i64()},${r.y.round().to_i64()},${r.width.round().to_i64()},${r.height.round().to_i64()}")
+    }
+    argv.push(path.clone())
+    argv
+}
+
+pub fn macos_capture(name: str, crop: Option<Region>) -> CaptureResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { ToolError } {
+    if name != "macos-screencapture" { fail tool_error("unsupported macOS capture backend: ${name}") }
+    let tmp: str = macos_temp_png_path()
+    let argv: Vec<str> = macos_capture_argv(crop, tmp.clone())
+    let _out: std.sys.BytesOutput = try { macos_run_argv(argv, 15_000_000_000u64, 1_048_576u64)? } catch { ToolError { message } => fail tool_error(macos_capture_error_text(message)) }
+    let png: Vec<u8> = try { std.sys.Fs.read(tmp)? } catch { std.sys.IoError { .. } => fail tool_error(macos_capture_error_text("output file was not written")) }
+    let removed: bool = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = removed
+    let dims: Option<PngInfo> = png_dimensions(png)
+    if dims is .None { fail tool_error(macos_capture_error_text("output was not a valid PNG")) }
+    let info: PngInfo = dims ?? PngInfo { width: 0u64, height: 0u64 }
+    CaptureResult { png, width: info.width, height: info.height, backend: "macos-screencapture".clone() }
+}
+
+fn macos_px(value: f64) -> str {
+    "${value.round().to_i64()}"
+}
+
+/// Build the helper argv for one normalized action against a captured view.
+/// Returns .None for actions that do not need the input helper.
+pub fn macos_input_argv(helper: str, view: Region, action: Action) -> Option<Vec<str>> {
+    match action {
+        .Move { x, y } => {
+            let p: (f64, f64) = view_to_global_px(view, x, y)
+            .Some([helper.clone(), "move".clone(), macos_px(p.0), macos_px(p.1)])
+        },
+        .Click { x, y, button, count } => {
+            let p: (f64, f64) = view_to_global_px(view, x, y)
+            let times: u64 = std.num.clamp(count, 1u64, 3u64)
+            .Some([helper.clone(), "click".clone(), macos_px(p.0), macos_px(p.1), button.name(), "${times}"])
+        },
+        .Drag { x, y, x2, y2, button, duration_ms } => {
+            let p: (f64, f64) = view_to_global_px(view, x, y)
+            let q: (f64, f64) = view_to_global_px(view, x2, y2)
+            let dur: u64 = std.num.min(duration_ms, 3000u64)
+            .Some([helper.clone(), "drag".clone(), macos_px(p.0), macos_px(p.1), macos_px(q.0), macos_px(q.1), button.name(), "${dur}"])
+        },
+        .Scroll { x, y, dx, dy } => {
+            let argv: Vec<str> = [helper.clone(), "scroll".clone(), macos_px(dx), macos_px(dy)]
+            if x is .Some(xv) && y is .Some(yv) {
+                let p: (f64, f64) = view_to_global_px(view, xv, yv)
+                argv.push(macos_px(p.0))
+                argv.push(macos_px(p.1))
+            }
+            .Some(argv)
+        },
+        .TypeText { text } => .Some([helper.clone(), "type".clone(), text.clone()]),
+        .Key { combo } => .Some([helper.clone(), "key".clone(), combo.clone()]),
+        _ => .None,
+    }
+}
+
+fn macos_missing_input_error(helper: str) -> ToolError {
+    tool_error("macOS input helper not found at ${helper} (build it on macOS with sh helpers/macos/build-helper.sh or set BLOOD_DRIVE_MACOS_HELPER)")
+}
+
+pub fn macos_execute(name: str, view: Region, action: Action) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
+    if action is .Wait {
+        match action { .Wait { ms } => std.time.sleep(std.time.millis(std.num.min(ms, 3000u64).to_i64())), _ => () }
+        return ()
+    }
+    if name != "macos-cgevent" { fail tool_error("unsupported macOS input backend: ${name}") }
+    let helper: str = macos_input_helper_path()
+    if !macos_exists(helper) { fail macos_missing_input_error(helper) }
+    let argv: Option<Vec<str>> = macos_input_argv(helper, view, action)
+    match argv {
+        .Some(cmd) => {
+            let _ = macos_run_argv(cmd, 8_000_000_000u64, 1_048_576u64)?
+            ()
+        },
+        .None => (),
+    }
+}
+
+fn macos_clean_label(label: str) -> str {
+    let out: str = std.text.replace(std.text.replace(std.text.replace(label.clone(), "\n", " "), "\r", " "), "\t", " ")
+    if out.len() > 120 { out[0..out.floor_char_boundary(120)].clone() } else { out }
+}
+
+/// Overlay annotation command line in the same format as helpers/bd-overlay.c:
+/// coordinates are normalized 0..1000 over the overlay bounds.
+pub fn macos_overlay_command(a: Action) -> Option<str> {
+    match a {
+        .Mark { x, y, label, color } => .Some("mark ${x.round().to_i64()} ${y.round().to_i64()} ${color} ${macos_clean_label(label)}\n"),
+        .Arrow { x, y, x2, y2 } => .Some("arrow ${x.round().to_i64()} ${y.round().to_i64()} ${x2.round().to_i64()} ${y2.round().to_i64()} blue\n"),
+        .Draw { points, color } => {
+            let line: str = "draw ${color}"
+            for p in points { line.push(" ${p.0.round().to_i64()} ${p.1.round().to_i64()}") }
+            line.push("\n")
+            .Some(line)
+        },
+        .Clear => .Some("clear\n"),
+        _ => .None,
+    }
+}
+
+pub fn macos_overlay_spawn_argv(helper: str, linger_ms: str, cmd_file: str) -> Vec<str> {
+    let shell: str = "\"$0\" --linger-ms \"$1\" --file \"$2\" >/dev/null 2>&1 &"
+    ["sh", "-c", shell, helper.clone(), linger_ms.clone(), cmd_file.clone()]
+}
+
+fn macos_kill_overlays() needs { std.sys.Process } {
+    let killed: bool = try { macos_run_ok(["pkill", "-x", "bd-macos-overlay"], 3_000_000_000u64)?; true } catch { ToolError { .. } => false }
+    let _ = killed
+}
+
+pub fn macos_overlay_clear() needs { std.sys.Process } {
+    macos_kill_overlays()
+}
+
+pub fn macos_annotate(name: str, view: Region, actions: Vec<Action>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
+    if name != "macos-overlay" { fail tool_error("unsupported macOS overlay backend: ${name}") }
+    let helper: str = macos_overlay_helper_path()
+    if !macos_exists(helper) {
+        fail tool_error("macOS overlay helper not found at ${helper} (build it on macOS with sh helpers/macos/build-helper.sh or set BLOOD_DRIVE_MACOS_OVERLAY_HELPER)")
+    }
+    let cmds: str = ""
+    let had_clear: bool = false
+    for i in 0..actions.len() {
+        let a: Action = actions.get_cloned(i) ?? Action.Clear
+        if a is .Clear { had_clear = true }
+        if macos_overlay_command(a) is .Some(line) { cmds.push(line) }
+    }
+    if had_clear { macos_kill_overlays() }
+    let has_draw: bool = cmds.contains("mark ") || cmds.contains("arrow ") || cmds.contains("draw ")
+    if !has_draw { return () }
+    let cmd_file: str = "/tmp/blood-drive-macos-overlay-${std.sys.Clock.now()}.txt"
+    let _ = try { std.sys.write_text(cmd_file, cmds)? } catch { std.sys.IoError { .. } => fail tool_error("could not write macOS overlay command file") }
+    let linger: str = std.sys.Env.var("BLOOD_DRIVE_OVERLAY_LINGER_MS") ?? "4000"
+    let spawn: Vec<str> = macos_overlay_spawn_argv(helper, linger, cmd_file)
+    macos_run_ok(spawn, 3_000_000_000u64)?
+}
+
+fn macos_ax_argv(helper: str, max_depth: u64) -> Vec<str> {
+    let depth: u64 = std.num.clamp(max_depth, 1u64, 8u64)
+    [helper.clone(), "ax".clone(), "${depth}"]
+}
+
+/// Dump the frontmost application's Accessibility tree as JSON (bounded depth).
+/// Requires Accessibility permission; implemented in the native input helper.
+pub fn macos_ax_dump(max_depth: u64) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+    let helper: str = macos_input_helper_path()
+    if !macos_exists(helper) { fail macos_missing_input_error(helper) }
+    let argv: Vec<str> = macos_ax_argv(helper, max_depth)
+    let out: std.sys.BytesOutput = macos_run_argv(argv, 10_000_000_000u64, 8_000_000u64)?
+    try { std.text.from_utf8(out.stdout.clone())? } catch { std.Malformed { .. } => fail tool_error("macOS AX helper returned non-UTF-8 output") }
+}

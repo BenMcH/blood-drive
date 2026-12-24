@@ -12,9 +12,10 @@ Two ways to use the same engine:
 - **`blood-drive mcp`** — a stdio Model Context Protocol server so Claude Code,
   Codex, Cursor, OpenCode or any MCP client can observe and control the desktop.
 
-Linux (Wayland first, X11 supported) is implemented today. The engine is
-structured so macOS and Windows backends can be added behind the same platform
-layer.
+Linux (Wayland first, X11 supported) is implemented today. The macOS backend
+(`screencapture` capture, CoreGraphics event input, AppKit click-through
+overlay and a bounded Accessibility tree helper) is implemented behind the same
+platform layer but unverified on real macOS hardware; Windows is planned.
 
 > Independent project. Inspired by OpenAI's Skydive announcement and by the
 > open-source [open-skydive](https://github.com/Valen-Team/open-skydive)
@@ -40,7 +41,12 @@ Verified on this repository's Ubuntu 24.04 test host:
 | xdg-desktop-portal **RemoteDesktop** input + PipeWire live stream | **not yet** (see Roadmap) |
 | Click-through overlay annotations (Wayland layer-shell) | verified in headless Sway (pixel diff + screenshot) |
 | GNOME native Wayland overlay | not supported (GNOME lacks layer-shell) |
-| macOS / Windows backends | planned |
+| macOS capture via `screencapture` CLI | implemented; pure command tests on Linux; not run on macOS hardware |
+| macOS input via native CoreGraphics helper | implemented (permission error reporting); pure mapping tests on Linux; not run on macOS hardware |
+| macOS click-through overlay via AppKit helper | implemented; pure command/spawn tests on Linux; not run on macOS hardware |
+| macOS Accessibility tree dump (`ax` helper) | implemented (best effort); not run on macOS hardware |
+| macOS ScreenCaptureKit / AX streaming, multi-display union | planned |
+| Windows backend | planned |
 | Realtime voice / continuous video stream | planned |
 
 Read the research and design notes in [`docs/`](docs/):
@@ -51,6 +57,9 @@ Read the research and design notes in [`docs/`](docs/):
   formats, env precedence, secret rules, action JSON protocol.
 - [`docs/LINUX_WAYLAND.md`](docs/LINUX_WAYLAND.md) — portal, PipeWire, uinput,
   wlroots, layer-shell and headless test details.
+- [`docs/MACOS.md`](docs/MACOS.md) — macOS permissions, native helper build,
+  capture/input/overlay/AX mapping, supported features and honest verification
+  status (unverified on macOS hardware).
 - [`docs/MCP.md`](docs/MCP.md) — MCP boundary, tool schemas and reference notes.
 - [`docs/BLOOD_RECIPES.md`](docs/BLOOD_RECIPES.md) — verified Blood 0.0.19 API
   recipes used by this implementation.
@@ -75,6 +84,13 @@ Optional overlay helper (Wayland layer-shell; needs `libwayland-dev`,
 
 ```sh
 sh helpers/build-overlay.sh
+```
+
+macOS helpers (must be built on macOS with Xcode Command Line Tools, then grant
+Screen Recording and Accessibility permissions; see [`docs/MACOS.md`](docs/MACOS.md)):
+
+```sh
+sh helpers/macos/build-helper.sh
 ```
 
 Optional `/dev/uinput` permission rule (lets a local user create the virtual
@@ -113,7 +129,10 @@ otherwise; input uses `/dev/uinput` (root or udev rule), `ydotool` or `wtype`.
 On X11, capture uses ImageMagick `import` and input uses `xdotool`. Override
 the ladder with `BLOOD_DRIVE_CAPTURE`, `BLOOD_DRIVE_INPUT` or
 `BLOOD_DRIVE_OVERLAY` (for example `grim`, `portal-screenshot`, `x11-import`,
-`uinput`, `xdotool`, `wtype`, `ydotool`, `layer-shell`).
+`uinput`, `xdotool`, `wtype`, `ydotool`, `layer-shell`, `macos-screencapture`,
+`macos-cgevent`, `macos-overlay`). On macOS, capture uses `/usr/sbin/screencapture`
+and input/overlay/AX use the native helpers under `helpers/macos/` (set
+`BLOOD_DRIVE_MACOS_HELPER` / `BLOOD_DRIVE_MACOS_OVERLAY_HELPER` if needed).
 
 ## Agent mode (bring your own tokens)
 
@@ -233,6 +252,7 @@ driver.blood      capture/execute/annotate state, view tracking, status JSON
 backend.blood     backend dispatch + fake backend
 linux.blood       Linux capture/input/overlay backends
 linux_uinput.blood native /dev/uinput virtual absolute pointer + keyboard (FFI)
+macos.blood       macOS screencapture capture, CGEvent/overlay/AX helper dispatch
 provider.blood    OpenAI Responses/Chat/Anthropic HTTP clients + prompts
 agent.blood       capture -> model -> approve -> execute loop
 mcp.blood         MCP schemas, tools and JSON-RPC dispatch
@@ -240,6 +260,9 @@ transport.blood   stdio line/framing loop
 helpers/bd-overlay.c   C Wayland layer-shell + cairo click-through overlay
 helpers/portal_bridge.py  portal Screenshot helper (python3-gi)
 helpers/build-overlay.sh  builds helpers/bd-overlay
+helpers/macos/bd-macos-input.m    C CoreGraphics input + AX tree helper
+helpers/macos/bd-macos-overlay.m  ObjC AppKit click-through overlay helper
+helpers/macos/build-helper.sh     builds both macOS helpers on macOS
 scripts/          probes, mock provider, end-to-end scripts, udev helper
 ```
 
@@ -252,7 +275,7 @@ actions are scoped to that region; never expanded.
 
 ```sh
 BLOOD_CPU=generic blood check
-BLOOD_CPU=generic blood test        # 26 tests: types, config, MCP, provider
+BLOOD_CPU=generic blood test        # 31 tests: types, config, MCP, provider, macOS pure helpers
 BLOOD_CPU=generic blood lint
 
 # Agent loop against a deterministic mock provider (fake desktop, no input)
@@ -273,8 +296,11 @@ sh scripts/wayland-probe.sh
    on GNOME/KDE and continuous frame stream (reference implementation notes in
    `docs/LINUX_WAYLAND.md`). The portal Screenshot helper already gives capture
    on portal desktops.
-2. **macOS backend**: ScreenCaptureKit capture, CGEvent input, Accessibility
-   tree, overlay window.
+2. **macOS backend**: implemented for `screencapture` CLI capture, CGEvent input,
+   click-through AppKit overlay and a bounded Accessibility tree dump helper —
+   covered by pure tests on Linux but **unverified on real macOS hardware**;
+   ScreenCaptureKit capture/streaming, multi-display union and AX streaming
+   remain future work.
 3. **Windows backend**: Windows Graphics Capture, SendInput, UIA.
 4. **Live/Realtime mode**: stream frames (paced by screen change) and audio to
    OpenAI Realtime / Gemini Live with tool-call approval, as described in

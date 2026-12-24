@@ -23,14 +23,20 @@ pub fn backend_capture(info: PlatformInfo, crop: Option<Region>, override: str) 
     if name == "none" || name == "unsupported" {
         fail tool_error("no supported screen capture backend (install grim on wlroots, gnome-screenshot/spectacle, or run on X11 with ImageMagick/ffmpeg)")
     }
+    if info.kind == .Macos || name == "macos-screencapture" {
+        return macos_capture(name, crop)?
+    }
     linux_capture(name, info, crop)?
 }
 
-pub fn backend_execute(info: PlatformInfo, view: Region, action: Action) -> () needs { std.sys.Process, std.sys.Clock, LinuxInput } fails { ToolError } {
+pub fn backend_execute(info: PlatformInfo, view: Region, action: Action) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, LinuxInput } fails { ToolError } {
     let name: str = info.input_backend.clone()
     if name == "fake" { return () }
     if name == "none" || name == "unsupported" {
         fail tool_error("no supported input backend (need xdotool on X11, or ydotool/dotool/uinput on Wayland)")
+    }
+    if info.kind == .Macos || name == "macos-cgevent" {
+        return macos_execute(name, view, action)?
     }
     linux_execute(name, info, view, action)?
 }
@@ -41,10 +47,17 @@ pub fn backend_annotate(info: PlatformInfo, view: Region, actions: Vec<Action>) 
     if name == "none" || name == "unsupported" {
         fail tool_error("no overlay backend for this compositor (Wayland overlay needs layer-shell on KDE/sway/Hyprland; GNOME is not supported)")
     }
+    if info.kind == .Macos || name == "macos-overlay" {
+        return macos_annotate(name, view, actions)?
+    }
     linux_annotate(name, view, actions)?
 }
 
 pub fn backend_stop_overlay(info: PlatformInfo) -> () needs { std.sys.Process } fails { ToolError } {
     if info.overlay_backend == "fake" || info.overlay_backend == "none" { return () }
+    if info.kind == .Macos || info.overlay_backend == "macos-overlay" {
+        macos_overlay_clear()
+        return ()
+    }
     linux_overlay_clear(info)
 }

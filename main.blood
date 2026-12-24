@@ -23,7 +23,7 @@ fn env_flag(name: str) -> bool needs { std.sys.Env } {
 }
 
 fn usage_text() -> str {
-    "blood-drive 0.1.0 — Skydive-style desktop agent (bring your own model tokens)\n\nusage: blood-drive <command> [options]\n\n  agent <goal> [options]            capture -> model -> desktop loop\n      --provider NAME               openai|openai-chat|opencode|opencode-go|openrouter|\n                                    deepseek|anthropic|gemini|ollama|lmstudio|custom\n      --model ID                    model id (or BLOOD_DRIVE_MODEL)\n      --base-url URL                override the provider base URL\n      --protocol STYLE              responses|chat|anthropic (custom endpoints)\n      --max-steps N                 default 12\n      --approval MODE               ask|smart|auto (default smart)\n      --dry-run                     plan only, never inject input\n      --once                        one planning step only\n      --guide-only                  only draw annotations; never inject input\n\n  mcp [--allow-live]                MCP stdio server (newline-delimited JSON-RPC)\n  doctor [--json]                   read-only environment and config check\n  observe [--out PATH]              capture a PNG screenshot\n  move X Y | click X Y | drag X1 Y1 X2 Y2 | scroll DX DY\n  type TEXT | key COMBO             inject a single direct action (pixel coords)\n  act --actions JSON [--live]       validate or execute MCP-style pixel actions\n  annotate --actions JSON           draw annotations (mark/arrow/draw/clear)\n  --help, --version\n\nProviders are configured with .env or process environment:\n  OPENAI_API_KEY, OPENCODE_API_KEY, OPENROUTER_API_KEY, DEEPSEEK_API_KEY,\n  ANTHROPIC_API_KEY, GEMINI_API_KEY, BLOOD_DRIVE_API_KEY + BLOOD_DRIVE_BASE_URL\n  BLOOD_DRIVE_PROVIDER, BLOOD_DRIVE_MODEL, BLOOD_DRIVE_APPROVAL, BLOOD_DRIVE_REGION\n  BLOOD_DRIVE_GUIDE_ONLY, BLOOD_DRIVE_DRY_RUN, BLOOD_DRIVE_APPROVAL\n"
+    "blood-drive 0.1.0 — Skydive-style desktop agent (bring your own model tokens)\n\nusage: blood-drive <command> [options]\n\n  agent <goal> [options]            capture -> model -> desktop loop\n      --provider NAME               openai|openai-chat|opencode|opencode-go|openrouter|\n                                    deepseek|anthropic|gemini|ollama|lmstudio|custom\n      --model ID                    model id (or BLOOD_DRIVE_MODEL)\n      --base-url URL                override the provider base URL\n      --protocol STYLE              responses|chat|anthropic (custom endpoints)\n      --max-steps N                 default 12\n      --approval MODE               ask|smart|auto (default smart)\n      --dry-run                     plan only, never inject input\n      --once                        one planning step only\n      --guide-only                  only draw annotations; never inject input\n\n  mcp [--allow-live]                MCP stdio server (newline-delimited JSON-RPC)\n  doctor [--json]                   read-only environment and config check\n  observe [--out PATH]              capture a PNG screenshot\n  ax [--max-depth N]                macOS Accessibility tree dump as JSON (helper required)\n  move X Y | click X Y | drag X1 Y1 X2 Y2 | scroll DX DY\n  type TEXT | key COMBO             inject a single direct action (pixel coords)\n  act --actions JSON [--live]       validate or execute MCP-style pixel actions\n  annotate --actions JSON           draw annotations (mark/arrow/draw/clear)\n  --help, --version\n\nProviders are configured with .env or process environment:\n  OPENAI_API_KEY, OPENCODE_API_KEY, OPENROUTER_API_KEY, DEEPSEEK_API_KEY,\n  ANTHROPIC_API_KEY, GEMINI_API_KEY, BLOOD_DRIVE_API_KEY + BLOOD_DRIVE_BASE_URL\n  BLOOD_DRIVE_PROVIDER, BLOOD_DRIVE_MODEL, BLOOD_DRIVE_APPROVAL, BLOOD_DRIVE_REGION\n  BLOOD_DRIVE_GUIDE_ONLY, BLOOD_DRIVE_DRY_RUN, BLOOD_DRIVE_APPROVAL\n"
 }
 
 fn config_summary() -> str needs { std.sys.Env, std.sys.Fs } {
@@ -195,6 +195,35 @@ fn cmd_act_json(args: Vec<str>, start: u64, annotations_only: bool) -> u8 needs 
     0
 }
 
+fn cmd_ax(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let max_depth: u64 = 3
+    let i: u64 = start
+    while i < args.len() {
+        let a: str = args.get_cloned(i) ?? ""
+        if a == "--max-depth" {
+            i += 1
+            if i >= args.len() { errln("--max-depth needs a value"); return 2 }
+            let v: str = args.get_cloned(i) ?? ""
+            let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(v.trim())?) } catch { std.Malformed { .. } => Option.None, std.Overflow { .. } => Option.None }
+            if parsed is .Some(n) { max_depth = n } else { errln("invalid --max-depth: ${v}"); return 2 }
+        } else if a == "--help" || a == "-h" {
+            outln("usage: blood-drive ax [--max-depth N]")
+            return 0
+        } else {
+            errln("unknown ax option: ${a}")
+            return 2
+        }
+        i += 1
+    }
+    if !std.os.macos() {
+        errln("ax is only available on macOS")
+        return 1
+    }
+    let tree: Option<str> = try { Option.Some(macos_ax_dump(max_depth)?) } catch { ToolError { message } => { errln("ax failed: ${message}"); return 1 } }
+    if tree is .Some(text) { outln(text) }
+    0
+}
+
 fn cmd_mcp(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, LinuxInput } {
     let allow_live: bool = env_flag("BLOOD_DRIVE_MCP_ALLOW_LIVE")
     let i: u64 = start
@@ -225,6 +254,7 @@ fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proce
     if cmd == "doctor" { return cmd_doctor(args, 1) }
     if cmd == "mcp" { return cmd_mcp(args, 1) }
     if cmd == "observe" || cmd == "screenshot" { return cmd_observe(args, 1) }
+    if cmd == "ax" { return cmd_ax(args, 1) }
     if cmd == "act" { return cmd_act_json(args, 1, false) }
     if cmd == "annotate" { return cmd_act_json(args, 1, true) }
     if cmd == "agent" {
