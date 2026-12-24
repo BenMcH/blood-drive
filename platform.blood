@@ -74,7 +74,7 @@ pub fn find_tool_in(tools: Vec<str>, wants: Vec<str>) -> Option<str> {
 
 fn collect_tools() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let out: Vec<str> = []
-    for name in ["grim", "gnome-screenshot", "spectacle", "import", "ffmpeg", "wl-copy", "wl-paste", "xclip", "xdotool", "ydotool", "wtype", "dotool", "swaymsg", "hyprctl", "gdbus", "busctl", "python3", "gst-launch-1.0", "gst-inspect-1.0", "wlrctl", "kdotool", "qdbus", "powershell.exe", "powershell", "pwsh", "pwsh.exe"] {
+    for name in ["grim", "gnome-screenshot", "spectacle", "import", "ffmpeg", "wl-copy", "wl-paste", "xclip", "xdotool", "ydotool", "wtype", "dotool", "swaymsg", "hyprctl", "gdbus", "busctl", "python3", "gst-launch-1.0", "gst-inspect-1.0", "wlrctl", "kdotool", "qdbus", "tesseract", "powershell.exe", "powershell", "pwsh", "pwsh.exe"] {
         if find_tool(name) is .Some(_) { out.push(name.clone()) }
     }
     out
@@ -173,7 +173,11 @@ pub fn detect_platform(capture_override: str, input_override: str, overlay_overr
     } else {
         .Headless
     }
-    let tools: Vec<str> = if kind == .Fake { [] } else { collect_tools() }
+    let tools: Vec<str> = if kind == .Fake {
+        let ocr_only: Vec<str> = []
+        if find_tool("tesseract") is .Some(_) { ocr_only.push("tesseract".clone()) }
+        ocr_only
+    } else { collect_tools() }
     let dbus_addr: str = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? ""
     let xdg_runtime: str = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
     let dbus_socket: str = if xdg_runtime.is_empty() { "" } else { "${xdg_runtime}/bus" }
@@ -243,6 +247,10 @@ pub fn PlatformInfo.kind_name(info: PlatformInfo) -> str {
         .Windows => "windows",
         .Fake => "fake",
     }
+}
+
+pub fn PlatformInfo.ocr_available(info: PlatformInfo) -> bool {
+    has_tool(info.tools, "tesseract")
 }
 
 pub fn PlatformInfo.tools_text(info: PlatformInfo) -> str {

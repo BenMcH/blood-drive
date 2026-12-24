@@ -107,6 +107,10 @@ pub fn Driver.status_json(d: Driver) -> str {
     w.field_str("capture_backend", d.info.capture_backend)
     w.field_str("input_backend", d.info.input_backend)
     w.field_str("overlay_backend", d.info.overlay_backend)
+    let ocr_ok: bool = d.info.ocr_available()
+    w.field_bool("ocr_available", ocr_ok)
+    w.field_str("ocr_backend", if ocr_ok { "tesseract" } else { "none" })
+    if !ocr_ok { w.field_str("ocr_note", "local OCR unavailable: tesseract not found in PATH (install tesseract-ocr and language data such as tesseract-ocr-eng)") }
     w.field_bool("has_dbus", d.info.has_dbus)
     w.field_bool("has_uinput", d.info.has_uinput)
     w.field_bool("allow_live", d.allow_live)

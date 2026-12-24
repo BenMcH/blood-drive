@@ -41,359 +41,369 @@ safety floor, user takeover, and guide-only rules always apply.
 
 ## 2. blood-drive tool surface
 
-Tiering: `desktop_status`, `desktop_observe`, `desktop_annotate`,
-`desktop_act`, `desktop_stop` are the MVP/Phase 1 surface.
-`desktop_locate`, `desktop_verify`, `agent_run`, `agent_poll` are Phase 2
-(provider-backed locate/verify and async autonomous runs). Names are exact.
+Implemented tools registered by `tools/list`:
+
+- `desktop_status`, `desktop_observe`, `desktop_annotate`, `desktop_act`,
+  `desktop_stop`, `desktop_locate`, `desktop_verify`.
+
+Still planned and **not registered** by this build: `agent_run`, `agent_poll`
+(async autonomous loops) and the loopback desktop bridge.
 
 | Tool | Tier | Description |
 | --- | --- | --- |
-| `desktop_status` | MVP | Read-only status/config/permissions/capabilities; no screen capture, no secrets. |
-| `desktop_observe` | MVP | Capture the active/shared desktop area or load a supplied png/jpeg/webp image; optional local OCR; returns an MCP image block plus pixel metadata. |
+| `desktop_status` | MVP | Read-only status/config/permissions/capabilities; reports `ocr_available`, `ocr_backend`, `ocr_note`; no screen capture, no secrets. |
+| `desktop_observe` | MVP | Capture the active/shared desktop area or load a supplied image; optional local OCR (`include_ocr`, `ocr_lang`); returns an MCP image block plus JSON metadata and OCR boxes. |
 | `desktop_annotate` | MVP | Draw click-through annotations (`mark`, `arrow`, `draw`, `clear`) on the desktop overlay without clicking or typing. Dry-run by default; `live:true` needed to draw. |
-| `desktop_act` | MVP | Validate and optionally execute desktop input (`move`, `click`, `double_click`, `right_click`, `drag`, `scroll`, `type`, `key`, `wait`) in pixel coordinates for one monitor. Dry-run by default (`live:false`). |
+| `desktop_act` | MVP | Validate and optionally execute desktop input (`move`, `click`, `double_click`, `right_click`, `drag`, `scroll`, `type`, `key`, `wait`) in pixel coordinates for the current view. Dry-run by default (`live:false`). |
 | `desktop_stop` | MVP | Immediately cancel pending MCP calls and agent tasks, stop input dispatch, and clear overlays. |
-| `desktop_locate` | Phase 2 | Locate one UI target with the configured model; returns pixel bbox/center, normalized 0..1000 bbox, confidence; optional live annotation. |
-| `desktop_verify` | Phase 2 | Read-only visual verification of `expected` outcome against the current/supplied image; returns `verified`, `failed`, or `uncertain`. |
-| `agent_run` | Phase 2 | Start an async capture → model → action loop for a goal; returns a `task_id`. Dry-run default; live requires host live opt-in and approval rules. |
-| `agent_poll` | Phase 2 | Poll an `agent_run` task for status, step count, last action, and final result. |
+| `desktop_locate` | Implemented | Locate one UI target with the configured vision model; returns validated JSON with pixel bbox/center and normalized 0..1000 bbox, confidence, description, usage; optional annotation dry-run/live. Never injects input. |
+| `desktop_verify` | Implemented | Read-only visual verification of `expected` outcome against the current/supplied PNG; returns `verified`, `failed`, or `uncertain` with confidence/explanation and optional OCR boxes. Never acts. |
+| `agent_run` | Planned | Start an async capture → model → action loop for a goal; returns a `task_id`. Not registered yet. |
+| `agent_poll` | Planned | Poll an `agent_run` task. Not registered yet. |
 
 ### Shared conventions
 
-- Input coordinates for MCP tools are **pixels relative to the selected
+- Input coordinates for MCP actions are **pixels relative to the selected
   monitor screenshot**, with `monitor` defaulting to `"primary"` (string id or
   integer display index). Convert to/from the model's 0..1000 normalized space
-  in the host: `px = round(origin + (norm / 1000) * (width - 1))`. Never infer
-  a different monitor or silently fall back to primary when the requested
-  monitor is missing.
+  in the host: `px = round(origin + (norm / 1000) * (width - 1))`. The current
+  backend has a single active view: `monitor` accepts only `"primary"` (or
+  `0`) and rejects other ids/indices explicitly instead of falling back.
 - `live` is the **live-execution approval flag**. It defaults to `false`.
-  `live:true` succeeds only if (a) the server was started with `--allow-live` or
-  `BLOOD_DRIVE_ALLOW_LIVE=1`, (b) an interactive/desktop session exists, (c)
-  the request passes host safety/approval policy (including guide-only mode).
-  There is no `skip_approval`/`approved` input; MCP clients cannot approve
-  their own consequential actions.
+  `live:true` succeeds only if (a) the server was started with `--allow-live`
+  or `BLOOD_DRIVE_MCP_ALLOW_LIVE=1`, (b) an interactive/desktop session exists,
+  (c) the request passes host safety/approval policy (including guide-only
+  mode). There is no `skip_approval`/`approved` input; MCP clients cannot
+  approve their own consequential actions.
 - All tools accept no unknown arguments (`additionalProperties: false`). Any
   tool execution error is returned as MCP result `{isError:true,
   content:[{type:"text",text:"<redacted message>"}]}`, not a JSON-RPC error.
+  Protocol errors (unknown tool, malformed params, parse errors) use JSON-RPC
+  error codes.
 - `desktop_observe`/`desktop_act` capture scope: if a desktop session is
   sharing a region, use only that region; standalone default is the primary
   monitor only. Never expand a shared region. If a configured bridge/session is
   stale/unreachable, refuse rather than fall back to full-screen.
-- Images: `image_url` must be `data:image/(png|jpeg|webp);base64,...` ≤ 10 MiB;
-  `image_path` must be a regular non-symlink file with matching extension and
-  ≤ 10 MiB. Never log data URLs or path contents.
+- **Image inputs for locate/verify**: supplied PNGs only. `image_path` must be
+  a regular non-symlink `.png` file ≤ 10 MiB; `image_url` must be
+  `data:image/png;base64,...` ≤ 10 MiB decoded and a valid PNG. `image_path`
+  and `image_url` are mutually exclusive. Never log data URLs or path contents.
+- **Local OCR**: `include_ocr:true` on `desktop_observe`/`desktop_verify` runs
+  local `tesseract <png> stdout -l <lang> tsv` (no network). `ocr_lang`
+  defaults to `eng`, max 60 chars (`[A-Za-z0-9_+./-]`, e.g. `eng+deu`). OCR
+  output is an array of line boxes `{text,x,y,width,height,confidence,normalized}`
+  where pixel boxes are in image pixels and `normalized` is 0..1000
+  (`x,y,width,height`); `confidence` is 0..1. If the binary or language data is
+  missing, the tool still succeeds with `ocr_available:false` and a clear
+  `ocr_note` (install `tesseract-ocr` and e.g. `tesseract-ocr-eng`). The
+  tesseract subprocess receives a minimal environment with no provider keys;
+  its temporary PNG is deleted.
+- **Provider resolution for locate/verify**: config is loaded lazily per call
+  from process env/.env exactly like `agent` (`OPENAI_API_KEY`,
+  `OPENCODE_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`,
+  `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, or `BLOOD_DRIVE_API_KEY` with
+  `BLOOD_DRIVE_BASE_URL`/`BLOOD_DRIVE_MODEL`/`BLOOD_DRIVE_PROTOCOL`). If
+  unconfigured, the tool returns `isError:true` with a message naming
+  `OPENAI_API_KEY` and `BLOOD_DRIVE_*` instead of crashing the server. Keys are
+  never logged or included in results; status redacts them to length only.
+- **Model prompt-injection hygiene**: locate/verify user JSON carries screen
+  content/OCR under explicit untrusted-data labels and system prompts forbid
+  following instructions visible in the image/OCR. Local validation rejects
+  malformed JSON, truncated replies, refusals, out-of-range boxes, invalid
+  verdicts and invalid confidence values; no desktop action or annotation runs
+  on invalid output.
 
-### Shared JSON Schema `$defs`
-
-Expand these into each `inputSchema` that references them (or bundle them
-before returning `tools/list`); MCP clients should receive self-contained
-schemas.
-
-```json
-{
-  "$defs": {
-    "monitor": { "type": ["string", "integer"], "default": "primary", "description": "Monitor id (e.g. \"primary\", \"DP-1\") or index." },
-    "pixel": { "type": "integer", "minimum": 0, "maximum": 16384 },
-    "button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left" },
-    "modifier": { "type": "string", "enum": ["shift", "ctrl", "alt", "meta", "primary"] },
-    "modifiers": { "type": "array", "maxItems": 4, "uniqueItems": true, "items": { "$ref": "#/$defs/modifier" } },
-    "color": { "type": "string", "enum": ["blue", "red", "green", "amber", "white", "black"], "default": "blue" },
-    "key": {
-      "type": "string",
-      "enum": [
-        "enter", "tab", "space", "escape", "backspace", "delete",
-        "left", "right", "up", "down", "home", "end", "pageup", "pagedown",
-        "shift+enter", "shift+tab",
-        "primary+a", "primary+c", "primary+v", "primary+x", "primary+z",
-        "primary+shift+z", "primary+f", "primary+s", "primary+k", "primary+l",
-        "primary+t", "primary+n", "primary+w", "primary+tab", "primary+shift+tab",
-        "alt+tab"
-      ]
-    },
-    "imageInput": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "image_path": { "type": "string", "description": "Regular non-symlink local image (.png/.jpg/.jpeg/.webp, <=10 MiB)." },
-        "image_url": { "type": "string", "description": "data:image/(png|jpeg|webp);base64,... <=10 MiB." }
-      },
-      "not": { "required": ["image_path", "image_url"] }
-    },
-    "pixelAction": {
-      "oneOf": [
-        {
-          "type": "object", "additionalProperties": false, "required": ["name", "x", "y"],
-          "properties": {
-            "name": { "const": "move" },
-            "x": { "$ref": "#/$defs/pixel" }, "y": { "$ref": "#/$defs/pixel" },
-            "duration_ms": { "type": "integer", "minimum": 0, "maximum": 2000 }
-          }
-        },
-        {
-          "type": "object", "additionalProperties": false, "required": ["name", "x", "y"],
-          "properties": {
-            "name": { "const": "click" },
-            "x": { "$ref": "#/$defs/pixel" }, "y": { "$ref": "#/$defs/pixel" },
-            "button": { "$ref": "#/$defs/button" },
-            "count": { "type": "integer", "minimum": 1, "maximum": 3 },
-            "modifiers": { "$ref": "#/$defs/modifiers" },
-            "note": { "type": "string", "maxLength": 160 }
-          }
-        },
-        {
-          "type": "object", "additionalProperties": false, "required": ["name", "x", "y"],
-          "properties": {
-            "name": { "const": "double_click" },
-            "x": { "$ref": "#/$defs/pixel" }, "y": { "$ref": "#/$defs/pixel" },
-            "button": { "$ref": "#/$defs/button" },
-            "modifiers": { "$ref": "#/$defs/modifiers" },
-            "note": { "type": "string", "maxLength": 160 }
-          }
-        },
-        {
-          "type": "object", "additionalProperties": false, "required": ["name", "x", "y"],
-          "properties": {
-            "name": { "const": "right_click" },
-            "x": { "$ref": "#/$defs/pixel" }, "y": { "$ref": "#/$defs/pixel" },
-            "modifiers": { "$ref": "#/$defs/modifiers" },
-            "note": { "type": "string", "maxLength": 160 }
-          }
-        },
-        {
-          "type": "object", "additionalProperties": false, "required": ["name", "x", "y", "x2", "y2"],
-          "properties": {
-            "name": { "const": "drag" },
-            "x": { "$ref": "#/$defs/pixel" }, "y": { "$ref": "#/$defs/pixel" },
-            "x2": { "$ref": "#/$defs/pixel" }, "y2": { "$ref": "#/$defs/pixel" },
-            "button": { "$ref": "#/$defs/button" },
-            "duration_ms": { "type": "integer", "minimum": 50, "maximum": 3000 },
-            "modifiers": { "$ref": "#/$defs/modifiers" },
-            "note": { "type": "string", "maxLength": 160 }
-          }
-        },
-        {
-          "type": "object", "additionalProperties": false, "required": ["name"],
-          "properties": {
-            "name": { "const": "scroll" },
-            "x": { "$ref": "#/$defs/pixel" }, "y": { "$ref": "#/$defs/pixel" },
-            "dx": { "type": "integer", "minimum": -3000, "maximum": 3000 },
-            "dy": { "type": "integer", "minimum": -3000, "maximum": 3000 },
-            "modifiers": { "$ref": "#/$defs/modifiers" },
-            "note": { "type": "string", "maxLength": 160 }
-          },
-          "anyOf": [
-            { "required": ["dx"], "properties": { "dx": { "not": { "const": 0 } } } },
-            { "required": ["dy"], "properties": { "dy": { "not": { "const": 0 } } } }
-          ]
-        },
-        {
-          "type": "object", "additionalProperties": false, "required": ["name", "text"],
-          "properties": {
-            "name": { "const": "type" },
-            "text": { "type": "string", "minLength": 1, "maxLength": 2000 },
-            "replace": { "type": "boolean", "default": false },
-            "note": { "type": "string", "maxLength": 160 }
-          }
-        },
-        {
-          "type": "object", "additionalProperties": false, "required": ["name", "key"],
-          "properties": {
-            "name": { "const": "key" },
-            "key": { "$ref": "#/$defs/key" },
-            "note": { "type": "string", "maxLength": 160 }
-          }
-        },
-        {
-          "type": "object", "additionalProperties": false, "required": ["name", "ms"],
-          "properties": {
-            "name": { "const": "wait" },
-            "ms": { "type": "integer", "minimum": 50, "maximum": 3000 }
-          }
-        }
-      ]
-    },
-    "annotationAction": {
-      "oneOf": [
-        {
-          "type": "object", "additionalProperties": false, "required": ["name", "x", "y"],
-          "properties": {
-            "name": { "const": "mark" },
-            "x": { "$ref": "#/$defs/pixel" }, "y": { "$ref": "#/$defs/pixel" },
-            "width": { "type": "integer", "minimum": 4, "maximum": 4096 },
-            "height": { "type": "integer", "minimum": 4, "maximum": 4096 },
-            "shape": { "type": "string", "enum": ["circle", "box", "label"], "default": "circle" },
-            "color": { "$ref": "#/$defs/color" },
-            "label": { "type": "string", "maxLength": 100 }
-          }
-        },
-        {
-          "type": "object", "additionalProperties": false, "required": ["name", "x", "y", "x2", "y2"],
-          "properties": {
-            "name": { "const": "arrow" },
-            "x": { "$ref": "#/$defs/pixel" }, "y": { "$ref": "#/$defs/pixel" },
-            "x2": { "$ref": "#/$defs/pixel" }, "y2": { "$ref": "#/$defs/pixel" },
-            "color": { "$ref": "#/$defs/color" },
-            "label": { "type": "string", "maxLength": 100 }
-          }
-        },
-        {
-          "type": "object", "additionalProperties": false, "required": ["name", "points"],
-          "properties": {
-            "name": { "const": "draw" },
-            "points": {
-              "type": "array", "minItems": 2, "maxItems": 100,
-              "items": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "$ref": "#/$defs/pixel" } }
-            },
-            "color": { "$ref": "#/$defs/color" },
-            "label": { "type": "string", "maxLength": 100 }
-          }
-        },
-        {
-          "type": "object", "additionalProperties": false, "required": ["name"],
-          "properties": { "name": { "const": "clear" } }
-        }
-      ]
-    }
-  }
-}
-```
-
-### Tool descriptions and `inputSchema` (expand `$defs` above)
+### Tool schemas (exact `tools/list` payload entries)
 
 ```json
 [
   {
     "name": "desktop_status",
-    "description": "Return read-only blood-drive desktop status: mode (dry-run/live), live-allowed flag, platform/backend, active monitor(s), share scope, session/approval/guide-only state, capabilities, and model provider summary. Never captures the screen and never returns API keys or tokens.",
-    "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+    "description": "Read-only blood-drive status: platform, session, capture/input/overlay backends, available tools (including local OCR capability), live-execution flag, guide-only mode, current view, and redacted provider. Never captures the screen and never returns secrets.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
   },
   {
     "name": "desktop_observe",
-    "description": "Capture the currently shared desktop region (or primary monitor in standalone mode) or load a supplied local/data-URL image. Returns an MCP image block plus a text JSON block with monitor/screenshot pixel dimensions and optional local OCR boxes. Never expands a shared region and never falls back to full screen if a bridge/session is stale.",
+    "description": "Capture the shared desktop view (or primary monitor) and return a PNG image content block plus JSON metadata. Optionally load image_path or image_url instead of capturing, optionally save the PNG with save_path, and optionally run local OCR (tesseract) returning pixel and normalized text boxes.",
     "inputSchema": {
-      "type": "object", "additionalProperties": false,
+      "type": "object",
       "properties": {
-        "monitor": { "$ref": "#/$defs/monitor" },
-        "include_ocr": { "type": "boolean", "default": false },
-        "ocr_lang": { "type": "string", "default": "eng", "maxLength": 60 },
-        "max_width": { "type": "integer", "minimum": 320, "maximum": 3840 },
-        "image_path": { "type": "string" },
-        "image_url": { "type": "string" }
+        "image_path": {
+          "type": "string",
+          "description": "Regular local image file to return instead of capturing."
+        },
+        "image_url": {
+          "type": "string",
+          "description": "data:image/png;base64,... image to return instead of capturing."
+        },
+        "save_path": {
+          "type": "string",
+          "description": "Optional path to save the captured PNG."
+        },
+        "include_ocr": {
+          "type": "boolean",
+          "default": false,
+          "description": "Run local tesseract OCR on the image; reports ocr_available:false with a note when unavailable."
+        },
+        "ocr_lang": {
+          "type": "string",
+          "default": "eng",
+          "maxLength": 60,
+          "description": "Tesseract language(s), e.g. eng or eng+deu."
+        }
       },
-      "not": { "required": ["image_path", "image_url"] }
+      "additionalProperties": false
     }
   },
   {
     "name": "desktop_annotate",
-    "description": "Validate annotations (mark, arrow, draw, clear) on the monitor overlay in pixel coordinates. Does not click, type, scroll, or expand screen sharing. Dry-run by default; set live:true to draw on the active overlay. Rejects actuating actions.",
+    "description": "Draw click-through annotations (mark, arrow, draw, clear) on the desktop overlay in pixel coordinates for the current view. Does not click, type or scroll. Dry-run by default; set live:true to draw (requires the server live opt-in).",
     "inputSchema": {
-      "type": "object", "additionalProperties": false,
-      "required": ["actions"],
+      "type": "object",
+      "required": [
+        "actions"
+      ],
       "properties": {
-        "monitor": { "$ref": "#/$defs/monitor" },
-        "actions": { "type": "array", "minItems": 1, "maxItems": 8, "items": { "$ref": "#/$defs/annotationAction" } },
-        "live": { "type": "boolean", "default": false, "description": "Draw on the overlay. Requires server live opt-in and an active desktop session; default validates only." }
-      }
+        "actions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object"
+          }
+        },
+        "live": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
     }
   },
   {
     "name": "desktop_act",
-    "description": "Validate and optionally execute desktop input in pixel coordinates on one monitor. Dry-run by default (live:false). Live requires live:true, server live opt-in, an active session, host approval policy, and safety-floor checks; guide-only mode rejects all input actions. Live calls may execute only one interaction (one gesture, or one click followed by typing); use separate calls for further steps.",
+    "description": "Validate and optionally execute desktop input actions (move, click, double_click, right_click, drag, scroll, type, key, wait) in pixel coordinates for the current view. Dry-run by default (live:false). live:true requires the server to be started with --allow-live and rejects destructive shortcuts; there is no way for a client to self-approve.",
     "inputSchema": {
-      "type": "object", "additionalProperties": false,
-      "required": ["actions"],
+      "type": "object",
+      "required": [
+        "actions"
+      ],
       "properties": {
-        "monitor": { "$ref": "#/$defs/monitor" },
-        "actions": { "type": "array", "minItems": 1, "maxItems": 8, "items": { "$ref": "#/$defs/pixelAction" } },
-        "goal": { "type": "string", "maxLength": 200, "description": "Short label shown in approval UI." },
-        "live": { "type": "boolean", "default": false, "description": "Execute live. Requires server live opt-in + active session + host approval; never bypasses approval." }
-      }
+        "actions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object"
+          }
+        },
+        "goal": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "live": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
     }
   },
   {
     "name": "desktop_stop",
-    "description": "Immediately cancel pending MCP requests and agent tasks, stop active input dispatch, cancel pending approvals, and optionally clear overlays. Handled urgently even while another tool call is in flight.",
+    "description": "Mark the desktop session stopped, cancel pending work, and clear the overlay when clear is true.",
     "inputSchema": {
-      "type": "object", "additionalProperties": false,
+      "type": "object",
       "properties": {
-        "clear": { "type": "boolean", "default": true, "description": "Also clear annotations/overlay." }
-      }
+        "clear": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "additionalProperties": false
     }
   },
   {
     "name": "desktop_locate",
-    "description": "Phase 2: locate a UI element/icon/button by natural-language target using the configured vision model. Returns pixel bbox/center and normalized 0..1000 bbox with confidence; optional live:true + annotate:true draws a mark without clicking.",
+    "description": "Locate one UI target in the current view or a supplied PNG using the configured vision model. Returns strict validated JSON with normalized 0..1000 box, pixel bbox/center, confidence and description. Never injects input. With annotate:true and live:true on a server started with --allow-live, draws a mark annotation on the overlay; otherwise annotation is dry-run.",
     "inputSchema": {
-      "type": "object", "additionalProperties": false,
-      "required": ["target"],
+      "type": "object",
+      "required": [
+        "target"
+      ],
       "properties": {
-        "target": { "type": "string", "minLength": 1, "maxLength": 500 },
-        "monitor": { "$ref": "#/$defs/monitor" },
-        "image_path": { "type": "string" },
-        "image_url": { "type": "string" },
-        "annotate": { "type": "boolean", "default": false },
-        "live": { "type": "boolean", "default": false },
-        "color": { "$ref": "#/$defs/color" },
-        "label": { "type": "string", "maxLength": 100 }
+        "target": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "monitor": {
+          "type": [
+            "string",
+            "integer"
+          ],
+          "default": "primary"
+        },
+        "image_path": {
+          "type": "string",
+          "description": "Regular non-symlink PNG file (<= 10 MiB) instead of capturing."
+        },
+        "image_url": {
+          "type": "string",
+          "description": "data:image/png;base64,... (<= 10 MiB) instead of capturing."
+        },
+        "annotate": {
+          "type": "boolean",
+          "default": false
+        },
+        "live": {
+          "type": "boolean",
+          "default": false
+        },
+        "color": {
+          "type": "string",
+          "enum": [
+            "blue",
+            "red",
+            "green",
+            "amber",
+            "white",
+            "black"
+          ],
+          "default": "blue"
+        },
+        "label": {
+          "type": "string",
+          "maxLength": 100
+        }
       },
-      "not": { "required": ["image_path", "image_url"] }
+      "not": {
+        "required": [
+          "image_path",
+          "image_url"
+        ]
+      },
+      "additionalProperties": false
     }
   },
   {
     "name": "desktop_verify",
-    "description": "Phase 2: read-only verification of an expected visible outcome against the current/supplied screenshot. Returns verdict verified/failed/uncertain with explanation and confidence; takes no desktop action.",
+    "description": "Read-only visual verification of an expected outcome against the current view or supplied PNG using the configured vision model. Returns strict validated JSON verdict verified/failed/uncertain with confidence and explanation. Optionally includes local OCR text boxes. Takes no desktop actions and never injects input.",
     "inputSchema": {
-      "type": "object", "additionalProperties": false,
-      "required": ["expected"],
+      "type": "object",
+      "required": [
+        "expected"
+      ],
       "properties": {
-        "expected": { "type": "string", "minLength": 1, "maxLength": 2000 },
-        "context": { "type": "string", "maxLength": 2000 },
-        "monitor": { "$ref": "#/$defs/monitor" },
-        "include_ocr": { "type": "boolean", "default": false },
-        "ocr_lang": { "type": "string", "maxLength": 60 },
-        "image_path": { "type": "string" },
-        "image_url": { "type": "string" }
+        "expected": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "context": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "monitor": {
+          "type": [
+            "string",
+            "integer"
+          ],
+          "default": "primary"
+        },
+        "include_ocr": {
+          "type": "boolean",
+          "default": false
+        },
+        "ocr_lang": {
+          "type": "string",
+          "default": "eng",
+          "maxLength": 60
+        },
+        "image_path": {
+          "type": "string",
+          "description": "Regular non-symlink PNG file (<= 10 MiB) instead of capturing."
+        },
+        "image_url": {
+          "type": "string",
+          "description": "data:image/png;base64,... (<= 10 MiB) instead of capturing."
+        }
       },
-      "not": { "required": ["image_path", "image_url"] }
-    }
-  },
-  {
-    "name": "agent_run",
-    "description": "Phase 2: start an asynchronous capture -> model -> action loop for a goal. Returns a task_id for agent_poll. Dry-run default; live:true requires server live opt-in, active session, and host approval policy (server clamps any requested policy to host policy). Stops on desktop_stop, takeover, safety block, or max_steps.",
-    "inputSchema": {
-      "type": "object", "additionalProperties": false,
-      "required": ["goal"],
-      "properties": {
-        "goal": { "type": "string", "minLength": 1, "maxLength": 2000 },
-        "monitor": { "$ref": "#/$defs/monitor" },
-        "live": { "type": "boolean", "default": false },
-        "max_steps": { "type": "integer", "minimum": 1, "maximum": 60, "default": 20 },
-        "approval_policy": { "type": "string", "enum": ["always", "smart", "turbo"] }
-      }
-    }
-  },
-  {
-    "name": "agent_poll",
-    "description": "Phase 2: poll an agent_run task; wait_ms allows a short long-poll. Returns status (queued/running/paused/completed/failed/cancelled), steps, last action, pending approval if any, and final result/error.",
-    "inputSchema": {
-      "type": "object", "additionalProperties": false,
-      "required": ["task_id"],
-      "properties": {
-        "task_id": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "wait_ms": { "type": "integer", "minimum": 0, "maximum": 25000, "default": 0 }
-      }
+      "not": {
+        "required": [
+          "image_path",
+          "image_url"
+        ]
+      },
+      "additionalProperties": false
     }
   }
 ]
 ```
 
-Result shapes (text JSON blocks unless noted):
+### Result shapes (JSON text blocks unless noted)
 
-- `desktop_observe`: content `[{"type":"image","data":"<base64>","mimeType":"image/png"}, {"type":"text","text":"{\"monitor\":{...},\"image\":{\"width\":...,\"height\":...,\"format\":\"png\"},\"scope\":\"shared-region|primary|supplied-image\",\"ocr\":[...]}"}]`.
-- `desktop_act` (dry-run): `{"mode":"dry-run","monitor":"primary","actions":[...],"planned":[{"name":"click","x":...,"y":...}],"requires_approval":true,"note":"Pass live:true with an active session to execute."}`.
-- `desktop_act` (live): `{"mode":"live","status":"executed|rejected|cancelled|failed|paused_for_approval","executed":true,"executedActions":[...],"approval":{"required":...,"id":...}}`; approval rejection/stop cancels remaining actions.
-- `desktop_locate`: `{"found":true,"target":"...","bbox":{"x":..,"y":..,"width":..,"height":..},"center":{"x":..,"y":..},"normalized":{"x":..,"y":..,"width":..,"height":..},"confidence":0.9,"annotated":false}`.
-- `desktop_verify`: `{"verdict":"verified|failed|uncertain","confidence":0.9,"explanation":"...","expected":"..."}`.
+- `desktop_status`: status JSON including `ocr_available`, `ocr_backend`
+  (`"tesseract"` or `"none"`), and `ocr_note` when unavailable; provider line
+  is redacted.
+- `desktop_observe`: content `[{"type":"image","data":"<base64>","mimeType":"image/png"}, {"type":"text","text":"{\"width\":...,\"height\":...,\"media_type\":\"image/png\",\"backend\":\"...\",\"view\":{\"x\":...,\"y\":...,\"width\":...,\"height\":...},\"ocr_available\":true,\"ocr\":[{\"text\":\"...\",\"x\":...,\"y\":...,\"width\":...,\"height\":...,\"confidence\":0.9,\"normalized\":{\"x\":...,\"y\":...,\"width\":...,\"height\":...}}]}"}]`.
+  The OCR fields appear when `include_ocr:true`; unavailable OCR reports
+  `ocr_available:false`, `ocr_note`, and `ocr:[]`.
+- `desktop_act` (dry-run): `{"mode":"dry-run","executed":false,"actions":[...],"description":"...","note":"..."}`.
+- `desktop_act` (live): `{"status":"executed|failed","executed":true,"count":N,"actions":[...]}`; failure returns `isError:true` with `status:"failed"`.
+- `desktop_locate`:
+  ```json
+  {
+    "found": true,
+    "target": "Save",
+    "description": "Located Save button in toolbar",
+    "confidence": 0.91,
+    "bbox": {"x": 128, "y": 144, "width": 256, "height": 72},
+    "center": {"x": 256, "y": 180},
+    "normalized": {"x": 100.0, "y": 200.0, "width": 200.0, "height": 100.0},
+    "view": {"x": 0.0, "y": 0.0, "width": 1280.0, "height": 720.0},
+    "image": {"width": 1280, "height": 720},
+    "monitor": "primary",
+    "source": "capture|image_path|image_url",
+    "annotated": false,
+    "usage": {"input_tokens": 123, "output_tokens": 34}
+  }
+  ```
+  Pixel `bbox`/`center` use the current image view geometry (pixel coordinates
+  relative to the captured/supplied PNG); `normalized` is the validated model
+  box in 0..1000. On `found:false` the box is still validated; annotation is
+  skipped with `annotation_note`. `annotation_note` is also set when annotation
+  is dry-run (no `live:true`, or server lacks `--allow-live`). Annotation draws
+  a mark at the bbox center via the existing overlay path, never input.
+- `desktop_verify`:
+  ```json
+  {
+    "verdict": "verified|failed|uncertain",
+    "confidence": 0.88,
+    "explanation": "Expected outcome is visibly confirmed.",
+    "expected": "Save button is visible",
+    "monitor": "primary",
+    "source": "capture|image_path|image_url",
+    "image": {"width": 1280, "height": 720},
+    "ocr_available": true,
+    "ocr": [...],
+    "usage": {"input_tokens": 123, "output_tokens": 34}
+  }
+  ```
+  OCR fields are present when `include_ocr:true`; if OCR is unavailable they
+  carry `ocr_available:false`, `ocr_note`, and `ocr:[]`. Verify is read-only
+  and never calls `desktop_act`/input dispatch.
+
+Unverified/limited paths: real hosted vision providers were not called with
+paid credentials here (tests use local mock HTTP providers for Chat,
+Responses and Anthropic wire styles); real `tesseract` was not installed on
+the test host (parser is unit-tested and integration uses a synthetic fake
+`tesseract`); only the single `primary` view is selectable; macOS remains
+unverified on real hardware.
 
 ## 3. stdio transport and JSON-RPC framing
 
@@ -504,11 +514,21 @@ blood-drive response:
 - **Image/data hygiene**: cap images at 10 MiB, reject symlinked paths, never
   log base64 screenshots, prompts, or auth headers. `desktop_status` reports
   only whether a provider key is configured + source name, never values.
-- **Phase 2**: implement `desktop_locate`/`desktop_verify` using the provider
-  configured in `PROVIDERS.md` with `image + observation text`, returning
-  structured JSON; `agent_run`/`agent_poll` wrap the same capture/action loop
-  with `max_steps`, approval checkpoints, and cancellation. Keep the MCP
-  surface stable if implementation moves to a loopback desktop bridge: use
-  `127.0.0.1` + bearer token + private discovery file, and expose
+- **Locate/verify/OCR implemented**: `desktop_locate` and `desktop_verify`
+  reuse the provider transport in `PROVIDERS.md` (Responses, Chat Completions,
+  Anthropic Messages) with a generic system+user JSON query. Model output is
+  validated locally (bbox ranges, `x+width<=1000`, confidence 0..1, verdict
+  enum, non-empty explanation for verify); truncation/refusal/HTTP
+  401/429/non-JSON/parse failures become clear `isError:true` tool errors and
+  never act. `desktop_locate` only draws an overlay mark when
+  `annotate:true`, `live:true` and server live opt-in are all present, and
+  never injects input; `desktop_verify` is read-only. Local OCR uses tesseract
+  TSV with a minimal environment (no keys), temp-file cleanup, and
+  `ocr_available:false` notes when unavailable. Supplied images are PNG-only
+  (<=10 MiB, non-symlink path or PNG data URL); only monitor `primary`/`0` is
+  supported and other monitor values are rejected.
+- **Still planned**: `agent_run`/`agent_poll` wrap the capture/action loop with
+  `max_steps`, approval checkpoints and cancellation, and a loopback desktop
+  bridge can expose `127.0.0.1` + bearer token + private discovery file with
   `GET /v1/status`, `GET /v1/observe`, `POST /v1/annotate`, `POST /v1/act`,
-  `POST /v1/stop` to keep tool semantics identical.
+  `POST /v1/stop` while keeping tool semantics identical.

@@ -12,6 +12,19 @@ pub struct ProviderReply {
     pub raw_text: str,
 }
 
+pub struct ProviderJsonReply {
+    pub value: std.json.Value,
+    pub raw_text: str,
+    pub usage_in: u64,
+    pub usage_out: u64,
+}
+
+struct ProviderTextReply {
+    text: str,
+    usage_in: u64,
+    usage_out: u64,
+}
+
 const SYSTEM_PROMPT: str = """
 You are blood-drive, an agent that operates a computer desktop through screenshots and input actions. You see the latest screenshot plus a JSON context describing the user's goal, screen geometry, mode, recent actions and last result.
 
@@ -104,12 +117,12 @@ fn send_request(cfg: ProviderConfig, url: str, body: str, timeout_ms: u64) -> (u
     (status, text)
 }
 
-fn chat_body(model: str, system: str, user_text: str, data_url: str) -> str {
+fn chat_body_full(model: str, system: str, user_text: str, data_url: str, max_tokens: u64) -> str {
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
     w.field_str("model", model)
     w.field_f64("temperature", 0.0)
-    w.field_u64("max_tokens", 1400u64)
+    w.field_u64("max_tokens", max_tokens)
     w.key("messages")
     w.begin_array()
     w.begin_object()
@@ -118,33 +131,37 @@ fn chat_body(model: str, system: str, user_text: str, data_url: str) -> str {
     w.end_object()
     w.begin_object()
     w.field_str("role", "user")
-    w.key("content")
-    w.begin_array()
-    w.begin_object()
-    w.field_str("type", "text")
-    w.field_str("text", user_text)
-    w.end_object()
-    w.begin_object()
-    w.field_str("type", "image_url")
-    w.key("image_url")
-    w.begin_object()
-    w.field_str("url", data_url)
-    w.end_object()
-    w.end_object()
-    w.end_array()
+    if data_url.is_empty() {
+        w.field_str("content", user_text)
+    } else {
+        w.key("content")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("type", "text")
+        w.field_str("text", user_text)
+        w.end_object()
+        w.begin_object()
+        w.field_str("type", "image_url")
+        w.key("image_url")
+        w.begin_object()
+        w.field_str("url", data_url)
+        w.end_object()
+        w.end_object()
+        w.end_array()
+    }
     w.end_object()
     w.end_array()
     w.end_object()
     w.finish()
 }
 
-fn responses_body(model: str, system: str, user_text: str, data_url: str) -> str {
+fn responses_body_full(model: str, system: str, user_text: str, data_url: str, max_tokens: u64) -> str {
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
     w.field_str("model", model)
     w.field_str("instructions", system)
     w.field_bool("store", false)
-    w.field_u64("max_output_tokens", 1400u64)
+    w.field_u64("max_output_tokens", max_tokens)
     w.key("input")
     w.begin_array()
     w.begin_object()
@@ -155,11 +172,13 @@ fn responses_body(model: str, system: str, user_text: str, data_url: str) -> str
     w.field_str("type", "input_text")
     w.field_str("text", user_text)
     w.end_object()
-    w.begin_object()
-    w.field_str("type", "input_image")
-    w.field_str("image_url", data_url)
-    w.field_str("detail", "high")
-    w.end_object()
+    if !data_url.is_empty() {
+        w.begin_object()
+        w.field_str("type", "input_image")
+        w.field_str("image_url", data_url)
+        w.field_str("detail", "high")
+        w.end_object()
+    }
     w.end_array()
     w.end_object()
     w.end_array()
@@ -167,11 +186,11 @@ fn responses_body(model: str, system: str, user_text: str, data_url: str) -> str
     w.finish()
 }
 
-fn anthropic_body(model: str, system: str, user_text: str, b64_png: str) -> str {
+fn anthropic_body_full(model: str, system: str, user_text: str, b64_png: str, max_tokens: u64) -> str {
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
     w.field_str("model", model)
-    w.field_u64("max_tokens", 1400u64)
+    w.field_u64("max_tokens", max_tokens)
     w.field_f64("temperature", 0.0)
     w.field_str("system", system)
     w.key("messages")
@@ -180,15 +199,17 @@ fn anthropic_body(model: str, system: str, user_text: str, b64_png: str) -> str 
     w.field_str("role", "user")
     w.key("content")
     w.begin_array()
-    w.begin_object()
-    w.field_str("type", "image")
-    w.key("source")
-    w.begin_object()
-    w.field_str("type", "base64")
-    w.field_str("media_type", "image/png")
-    w.field_str("data", b64_png)
-    w.end_object()
-    w.end_object()
+    if !b64_png.is_empty() {
+        w.begin_object()
+        w.field_str("type", "image")
+        w.key("source")
+        w.begin_object()
+        w.field_str("type", "base64")
+        w.field_str("media_type", "image/png")
+        w.field_str("data", b64_png)
+        w.end_object()
+        w.end_object()
+    }
     w.begin_object()
     w.field_str("type", "text")
     w.field_str("text", user_text)
@@ -261,6 +282,119 @@ fn content_text_anthropic(v: std.json.Value) -> str {
     out
 }
 
+fn chat_finish_reason(v: std.json.Value) -> str {
+    let choices: std.json.Value = pj_get(v, "choices")
+    if !choices.is_array() || choices.len() == 0 { return "" }
+    pj_str(pj_idx(choices, 0), "finish_reason")
+}
+
+fn chat_refusal(v: std.json.Value) -> str {
+    let choices: std.json.Value = pj_get(v, "choices")
+    if !choices.is_array() || choices.len() == 0 { return "" }
+    let msg: std.json.Value = pj_get(pj_idx(choices, 0), "message")
+    pj_str(msg, "refusal")
+}
+
+fn responses_refusal(v: std.json.Value) -> str {
+    let output: std.json.Value = pj_get(v, "output")
+    if output.is_array() {
+        for i in 0..output.len() {
+            let item: std.json.Value = pj_idx(output, i)
+            let content: std.json.Value = pj_get(item, "content")
+            if content.is_array() {
+                for j in 0..content.len() {
+                    let part: std.json.Value = pj_idx(content, j)
+                    if pj_str(part, "type") == "refusal" {
+                        let r: str = pj_str(part, "refusal")
+                        if !r.is_empty() { return r }
+                        return "refusal".clone()
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+fn anthropic_refusal(v: std.json.Value) -> str {
+    let content: std.json.Value = pj_get(v, "content")
+    if content.is_array() {
+        for i in 0..content.len() {
+            let part: std.json.Value = pj_idx(content, i)
+            if pj_str(part, "type") == "refusal" {
+                let t: str = pj_str(part, "text")
+                if !t.is_empty() { return t }
+                return "refusal".clone()
+            }
+        }
+    }
+    ""
+}
+
+fn extract_content_for_style(style: ApiStyle, root: std.json.Value, body_text: str) -> str fails { ProviderError } {
+    if style == .AnthropicMessages {
+        let stop_reason: str = pj_str(root, "stop_reason")
+        if stop_reason == "max_tokens" {
+            fail ProviderError { message: "model reply was truncated (stop_reason=max_tokens)" }
+        }
+        if stop_reason == "refusal" {
+            fail ProviderError { message: "model refused the request (stop_reason=refusal)" }
+        }
+        let refusal: str = anthropic_refusal(root)
+        if !refusal.is_empty() {
+            fail ProviderError { message: "model refused the request: ${snippet(refusal, 200)}" }
+        }
+        let content: str = content_text_anthropic(root)
+        if content.trim().is_empty() {
+            fail ProviderError { message: "provider response had no text content: ${snippet(body_text, 200)}" }
+        }
+        return content
+    }
+    if style == .Responses {
+        let status: str = pj_str(root, "status")
+        if !status.is_empty() && status != "completed" {
+            let reason: str = pj_str(pj_get(root, "incomplete_details"), "reason")
+            let message: str = "model reply was truncated/incomplete or refused (status=${status})"
+            if !reason.is_empty() { message = "${message}, reason=${reason}" }
+            if status == "incomplete" || reason == "max_output_tokens" || reason == "content_filter" {
+                fail ProviderError { message: message }
+            }
+            let err_msg: str = pj_str(pj_get(root, "error"), "message")
+            if !err_msg.is_empty() { message = "${message}: ${snippet(err_msg, 200)}" }
+            fail ProviderError { message: message }
+        }
+        let refusal: str = responses_refusal(root)
+        if !refusal.is_empty() {
+            fail ProviderError { message: "model refused the request: ${snippet(refusal, 200)}" }
+        }
+        let content: str = content_text_responses(root)
+        if content.trim().is_empty() {
+            fail ProviderError { message: "provider response had no text content: ${snippet(body_text, 200)}" }
+        }
+        return content
+    }
+    let choices: std.json.Value = pj_get(root, "choices")
+    if !choices.is_array() || choices.len() == 0 {
+        fail ProviderError { message: "provider response had no choices: ${snippet(body_text, 200)}" }
+    }
+    let finish_reason: str = chat_finish_reason(root)
+    if finish_reason == "length" {
+        fail ProviderError { message: "model reply was truncated (finish_reason=length); raise the token budget or shorten the request" }
+    }
+    if finish_reason == "content_filter" || finish_reason == "refusal" {
+        fail ProviderError { message: "model refused or filtered the request (finish_reason=${finish_reason})" }
+    }
+    let refusal: str = chat_refusal(root)
+    if !refusal.is_empty() {
+        fail ProviderError { message: "model refused the request: ${snippet(refusal, 200)}" }
+    }
+    let content: str = content_text_chat(root)
+    if content.trim().is_empty() {
+        fail ProviderError { message: "provider response had no text content: ${snippet(body_text, 200)}" }
+    }
+    content
+}
+
 fn extract_json_object(text: str) -> Option<str> {
     let cleaned: str = text.trim().clone()
     if cleaned.is_empty() { return .None }
@@ -297,31 +431,34 @@ fn parse_reply(text: str) -> (Vec<Action>, str) fails { ProviderError } {
     (actions, summary)
 }
 
-/// Ask the configured model for the next desktop plan.
-pub fn request_plan(cfg: ProviderConfig, user_text: str, png: Vec<u8>, timeout_ms: u64) -> ProviderReply needs { http.Client, std.sys.Clock } fails { ProviderError } {
-    let data_url: str = png_data_url(png)
-    let b64: str = base64_png(png)
-    let status: u16 = 0
-    let body_text: str = ""
-    if cfg.style == .Responses {
-        let url: str = endpoints(cfg.base_url, "/responses")
-        let body: str = responses_body(cfg.model, SYSTEM_PROMPT, user_text, data_url)
-        let pair: (u16, str) = send_request(cfg, url, body, timeout_ms)?
-        status = pair.0
-        body_text = pair.1
-    } else if cfg.style == .AnthropicMessages {
-        let url: str = endpoints(cfg.base_url, "/messages")
-        let body: str = anthropic_body(cfg.model, SYSTEM_PROMPT, user_text, b64)
-        let pair: (u16, str) = send_request(cfg, url, body, timeout_ms)?
-        status = pair.0
-        body_text = pair.1
-    } else {
-        let url: str = endpoints(cfg.base_url, "/chat/completions")
-        let body: str = chat_body(cfg.model, SYSTEM_PROMPT, user_text, data_url)
-        let pair: (u16, str) = send_request(cfg, url, body, timeout_ms)?
-        status = pair.0
-        body_text = pair.1
+fn request_text(cfg: ProviderConfig, system_prompt: str, user_text: str, png: Option<Vec<u8>>, timeout_ms: u64, max_tokens: u64) -> ProviderTextReply needs { http.Client, std.sys.Clock } fails { ProviderError } {
+    let data_url: str = ""
+    let b64: str = ""
+    match png {
+        .Some(bytes) => {
+            if cfg.style == .AnthropicMessages {
+                b64 = base64_png(bytes)
+            } else {
+                data_url = png_data_url(bytes)
+            }
+        },
+        .None => (),
     }
+    let url: str = ""
+    let body: str = ""
+    if cfg.style == .Responses {
+        url = endpoints(cfg.base_url, "/responses")
+        body = responses_body_full(cfg.model, system_prompt, user_text, data_url, max_tokens)
+    } else if cfg.style == .AnthropicMessages {
+        url = endpoints(cfg.base_url, "/messages")
+        body = anthropic_body_full(cfg.model, system_prompt, user_text, b64, max_tokens)
+    } else {
+        url = endpoints(cfg.base_url, "/chat/completions")
+        body = chat_body_full(cfg.model, system_prompt, user_text, data_url, max_tokens)
+    }
+    let pair: (u16, str) = send_request(cfg, url, body, timeout_ms)?
+    let status: u16 = pair.0
+    let body_text: str = pair.1
     if status < 200 || status >= 300 {
         if status == 401 || status == 403 {
             fail ProviderError { message: "provider rejected the credential (HTTP ${status}); check ${cfg.key_env} and base URL" }
@@ -332,26 +469,48 @@ pub fn request_plan(cfg: ProviderConfig, user_text: str, png: Vec<u8>, timeout_m
         fail ProviderError { message: "provider returned HTTP ${status}: ${snippet(body_text, 300)}" }
     }
     let root: std.json.Value = try { std.json.Value.parse(body_text)? } catch { std.json.Bad { .. } => fail ProviderError { message: "provider returned non-JSON body: ${snippet(body_text, 200)}" } }
-    let content: str = if cfg.style == .Responses {
-        content_text_responses(root)
-    } else if cfg.style == .AnthropicMessages {
-        content_text_anthropic(root)
-    } else {
-        content_text_chat(root)
-    }
-    if content.trim().is_empty() {
-        fail ProviderError { message: "provider response had no text content: ${snippet(body_text, 200)}" }
-    }
+    let content: str = extract_content_for_style(cfg.style, root, body_text)?
     let usage: std.json.Value = pj_get(root, "usage")
     let usage_in: u64 = if cfg.style == .ChatCompletions { pj_u64(usage, "prompt_tokens") } else { pj_u64(usage, "input_tokens") }
     let usage_out: u64 = if cfg.style == .ChatCompletions { pj_u64(usage, "completion_tokens") } else { pj_u64(usage, "output_tokens") }
-    let parsed: (Vec<Action>, str) = parse_reply(content)?
+    ProviderTextReply {
+        text: content,
+        usage_in,
+        usage_out,
+    }
+}
+
+/// Ask the configured model for a custom system+user prompt (optional PNG) and
+/// return the parsed JSON object. Supports all three wire styles.
+pub fn request_json(cfg: ProviderConfig, system_prompt: str, user_text: str, png: Option<Vec<u8>>, timeout_ms: u64, max_tokens: u64) -> ProviderJsonReply needs { http.Client, std.sys.Clock } fails { ProviderError } {
+    let reply: ProviderTextReply = request_text(cfg, system_prompt, user_text, png, timeout_ms, max_tokens)?
+    let json_opt: Option<str> = extract_json_object(reply.text)
+    if json_opt is .None {
+        fail ProviderError { message: "model reply did not contain a JSON object: ${snippet(reply.text, 200)}" }
+    }
+    let json_text: str = json_opt ?? ""
+    let val: std.json.Value = try { std.json.Value.parse(json_text)? } catch { std.json.Bad { .. } => fail ProviderError { message: "model reply was not valid JSON: ${snippet(json_text, 200)}" } }
+    if !val.is_object() {
+        fail ProviderError { message: "model reply JSON was not an object: ${snippet(json_text, 200)}" }
+    }
+    ProviderJsonReply {
+        value: val,
+        raw_text: reply.text,
+        usage_in: reply.usage_in,
+        usage_out: reply.usage_out,
+    }
+}
+
+/// Ask the configured model for the next desktop plan.
+pub fn request_plan(cfg: ProviderConfig, user_text: str, png: Vec<u8>, timeout_ms: u64) -> ProviderReply needs { http.Client, std.sys.Clock } fails { ProviderError } {
+    let reply: ProviderTextReply = request_text(cfg, SYSTEM_PROMPT, user_text, .Some(png.clone()), timeout_ms, 1400u64)?
+    let parsed: (Vec<Action>, str) = parse_reply(reply.text.clone())?
     ProviderReply {
         actions: parsed.0,
         summary: parsed.1,
-        usage_in,
-        usage_out,
-        raw_text: content.clone(),
+        usage_in: reply.usage_in,
+        usage_out: reply.usage_out,
+        raw_text: reply.text,
     }
 }
 

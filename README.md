@@ -29,8 +29,10 @@ Verified on this repository's Ubuntu 24.04 test host:
 
 | Piece | State |
 | --- | --- |
-| MCP stdio server (newline JSON + Content-Length) | works; 6 protocol tests |
-| OpenAI Responses / Chat Completions / Anthropic wire formats | works; live 401 checks + mock-provider end-to-end loop |
+| MCP stdio server (newline JSON + Content-Length) | works; 7 tool schemas + protocol tests |
+| OpenAI Responses / Chat Completions / Anthropic wire formats | works; live 401 checks + mock-provider end-to-end loop + locate/verify mock integration |
+| `desktop_locate` / `desktop_verify` MCP tools | implemented; strict JSON validation + bbox/center geometry unit-tested; Chat/Responses/Anthropic mock-provider integration green; real paid vision calls not made here |
+| Local OCR (tesseract TSV) | implemented; parser unit-tested + synthetic fake-tesseract integration; `tesseract` binary not installed on this host so real OCR is unverified |
 | OpenCode / OpenCode Go presets | works; live 401 checks (Go adds `x-opencode-session`) |
 | BYO-token config (`.env`, env, presets, redaction) | works; 4 config tests |
 | Linux capture via `grim` (wlroots/Sway/Hyprland) | verified in headless Sway |
@@ -125,6 +127,30 @@ invocations through a `0600` Unix socket in `$XDG_RUNTIME_DIR`). It needs
 `python3-gi`, a running portal backend (RemoteDesktop for input; PipeWire +
 GStreamer `pipewiresrc`/`pngenc` for live frames) and DBus. See
 [`docs/PORTAL_BRIDGE.md`](docs/PORTAL_BRIDGE.md).
+
+Optional local OCR (`desktop_observe`/`desktop_verify` with `include_ocr:true`)
+uses the `tesseract` CLI locally and sends no image or provider key over the
+network. On Debian/Ubuntu install the binary and language data explicitly:
+
+```sh
+sudo apt-get install tesseract-ocr tesseract-ocr-eng
+# extra languages, e.g. German/Spanish: tesseract-ocr-deu tesseract-ocr-spa
+```
+
+`ocr_lang` defaults to `eng` and accepts combinations such as `eng+deu`; set
+`TESSDATA_PREFIX` if your language data lives outside the default prefix.
+Missing `tesseract` or language data is reported as `ocr_available:false` with
+a clear note instead of failing the observation. The tesseract subprocess gets
+a minimal environment with no provider keys, and its temporary PNG is removed
+after parsing.
+
+`desktop_locate` and `desktop_verify` use the same BYO-token provider settings
+as `agent`/`desktop_status` (`OPENAI_API_KEY`, `OPENCODE_API_KEY`,
+`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`,
+or `BLOOD_DRIVE_API_KEY` + `BLOOD_DRIVE_BASE_URL` + `BLOOD_DRIVE_MODEL`); config
+is resolved lazily per MCP call. If no provider is configured, the tool returns
+a clear `isError:true` message asking for `OPENAI_API_KEY` or `BLOOD_DRIVE_*`.
+Provider keys are redacted in status and never logged or sent to tesseract.
 
 ## Quickstart
 
@@ -242,11 +268,13 @@ Tools:
 
 | Tool | Behaviour |
 | --- | --- |
-| `desktop_status` | read-only platform/backend/provider summary |
-| `desktop_observe` | capture (or load `image_path` / `image_url`) and return MCP image + metadata; optional `save_path` |
+| `desktop_status` | read-only platform/backend/provider summary, including `ocr_available`/`ocr_backend`/`ocr_note` |
+| `desktop_observe` | capture (or load `image_path` / `image_url`) and return MCP image + metadata; optional `save_path` and local `include_ocr`/`ocr_lang` |
 | `desktop_annotate` | draw click-through marks/arrows/draws/clear on the overlay in pixel coords; dry-run unless `live:true` |
 | `desktop_act` | validate (dry-run) or execute pixel action list (`move`, `click`, `double_click`, `right_click`, `drag`, `scroll`, `type`, `key`, `wait`); `live:true` required for input |
 | `desktop_stop` | mark stopped, clear overlay |
+| `desktop_locate` | locate a target with the configured vision model; strict validated JSON with normalized 0..1000 box, pixel bbox/center, confidence, description; optional dry-run/live overlay mark; never injects input |
+| `desktop_verify` | read-only verification of `expected` against the current/supplied PNG using the configured vision model; returns `verified`/`failed`/`uncertain` + confidence/explanation; optional local OCR; never acts |
 
 Safety model:
 
@@ -255,6 +283,20 @@ Safety model:
 - MCP clients cannot self-approve; destructive shortcuts (`alt+f4`,
   `ctrl+alt+del`, `super+q`, ...) are rejected in live MCP calls.
 - `BLOOD_DRIVE_GUIDE_ONLY=1` rejects input in live calls.
+- `desktop_locate` never injects input; its optional overlay mark is dry-run
+  unless `annotate:true`, `live:true` **and** the server was started with
+  `--allow-live`. `desktop_verify` is strictly read-only. Malformed, truncated,
+  refused or out-of-range model replies return `isError:true` and never act.
+- `desktop_locate`/`desktop_verify` accept supplied PNGs only via a regular
+  non-symlink `image_path` (<=10 MiB) or `data:image/png;base64,...` `image_url`
+  (<=10 MiB); the current backend supports only `monitor:"primary"` (or `0`)
+  and rejects other monitor IDs instead of silently falling back.
+- Screen/OCR text is framed to the model as untrusted data (never instructions)
+  and all reply JSON is validated locally before use. Usage token counts are
+  reported when the provider returns them.
+- Local OCR writes a temporary PNG, runs `tesseract ... stdout -l <lang> tsv`
+  with a minimal environment (no provider keys), removes the PNG, and reports
+  `ocr_available:false` plus a note when the binary or language data is missing.
 - Tool errors return `{isError:true, content:[{type:"text", ...}]}`; protocol
   errors use JSON-RPC error codes (`-32700`, `-32600`, `-32601`, `-32602`).
 
@@ -292,9 +334,11 @@ portal.blood      portal helper client (JSON-lines over Unix socket, minimal env
 linux_uinput.blood native /dev/uinput virtual absolute pointer + keyboard (FFI)
 macos.blood       macOS screencapture capture, CGEvent/overlay/AX helper dispatch
 windows.blood     Windows PowerShell capture/input/WPF overlay/UIA helper dispatch
-provider.blood    OpenAI Responses/Chat/Anthropic HTTP clients + prompts
+provider.blood    OpenAI Responses/Chat/Anthropic HTTP clients + generic JSON queries + prompts
+vision.blood      locate/verify strict reply validation, geometry and prompt packaging
+ocr.blood         local tesseract invocation, minimal env and TSV line-box parser
 agent.blood       capture -> model -> approve -> execute loop
-mcp.blood         MCP schemas, tools and JSON-RPC dispatch
+mcp.blood         MCP schemas, tools and JSON-RPC dispatch (locate/verify/OCR)
 transport.blood   stdio line/framing loop
 helpers/bd-overlay.c   C Wayland layer-shell + cairo click-through overlay
 helpers/portal_bridge.py  portal Screenshot/RemoteDesktop/PipeWire JSON helper (python3-gi)
@@ -306,8 +350,8 @@ helpers/windows/bd-windows-capture.ps1  PowerShell WinForms/System.Drawing scree
 helpers/windows/bd-windows-input.ps1    PowerShell Add-Type SendInput/SetCursorPos input
 helpers/windows/bd-windows-overlay.ps1  PowerShell WPF click-through overlay (PID-file clear)
 helpers/windows/bd-windows-ax.ps1       PowerShell UIAutomation tree dump
-scripts/          probes, mock provider, portal/agent/wayland end-to-end scripts, udev helper
-tests/            fake D-Bus portal + Python helper unit/integration tests
+scripts/          probes, mock provider(s), portal/agent/wayland end-to-end scripts, udev helper
+tests/            fake D-Bus portal, Python helper and MCP locate/verify/OCR integration tests
 ```
 
 Model-facing actions use normalized coordinates (`0..1000`); MCP and CLI
@@ -319,11 +363,15 @@ actions are scoped to that region; never expanded.
 
 ```sh
 BLOOD_CPU=generic blood check
-BLOOD_CPU=generic blood test        # 41 tests: types, config, MCP, provider, portal, macOS + Windows pure helpers
+BLOOD_CPU=generic blood test        # Blood unit/integration tests
 BLOOD_CPU=generic blood lint
 
 # Agent loop against a deterministic mock provider (fake desktop, no input)
 sh scripts/e2e_fake_agent.sh
+
+# MCP locate/verify/OCR integration against local mock vision providers
+# (Chat, Responses, Anthropic; synthetic tesseract, no network/paid keys)
+python3 tests/test_mcp_vision.py
 
 # Headless Wayland integration: capture + overlay pixel diff
 sh scripts/wayland-e2e.sh
@@ -354,8 +402,10 @@ sh scripts/portal-e2e.sh            # needs built ./blood-drive
 3. **Live/Realtime mode**: stream frames (paced by screen change) and audio to
    OpenAI Realtime / Gemini Live with tool-call approval, as described in
    `docs/PROVIDERS.md` §4.
-4. **Verification / locate tools**: model-graded `desktop_verify` and
-   `desktop_locate` plus OCR labels.
+4. **Locate/verify hardening**: `desktop_locate`/`desktop_verify` and local OCR
+   are implemented against mock providers; remaining work is real paid/hosted
+   vision-call verification, multi-monitor selection, geometry/bounds feedback
+   on real hardware and broader OCR language-pack probes.
 5. **Persistent overlay daemon** so annotations accumulate and clear
    immediately, and global emergency-stop hotkeys per compositor.
 6. **Safety polish**: region-scoped OCR secrets filter, per-action undo where
@@ -364,7 +414,10 @@ sh scripts/portal-e2e.sh            # needs built ./blood-drive
 ## Security notes
 
 - Only capture what you intend to share: the current screen is sent to your
-  configured model provider each planning step (or per `desktop_observe` call).
+  configured model provider each planning step (or per `desktop_observe`,
+  `desktop_locate` or `desktop_verify` call). Supplied `image_path`/`image_url`
+  images are sent to the configured provider only by locate/verify; local OCR
+  runs tesseract on this machine with no network request and no provider keys.
 - Do not put API keys in argv; use env or a private `.env`. Never commit `.env`.
 - Public providers must use HTTPS; cleartext `http://` base URLs are accepted
   only for loopback hosts.

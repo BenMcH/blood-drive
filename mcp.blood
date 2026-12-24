@@ -6,18 +6,42 @@ const TOOLS_JSON: str = """
 [
   {
     "name": "desktop_status",
-    "description": "Read-only blood-drive status: platform, session, capture/input/overlay backends, available tools, live-execution flag, guide-only mode, current view, and redacted provider. Never captures the screen and never returns secrets.",
-    "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+    "description": "Read-only blood-drive status: platform, session, capture/input/overlay backends, available tools (including local OCR capability), live-execution flag, guide-only mode, current view, and redacted provider. Never captures the screen and never returns secrets.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
   },
   {
     "name": "desktop_observe",
-    "description": "Capture the shared desktop view (or primary monitor) and return a PNG image content block plus JSON metadata. Optionally load image_path or image_url instead of capturing, and optionally save the PNG with save_path.",
+    "description": "Capture the shared desktop view (or primary monitor) and return a PNG image content block plus JSON metadata. Optionally load image_path or image_url instead of capturing, optionally save the PNG with save_path, and optionally run local OCR (tesseract) returning pixel and normalized text boxes.",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "image_path": { "type": "string", "description": "Regular local PNG file to return instead of capturing." },
-        "image_url": { "type": "string", "description": "data:image/png;base64,... image to return instead of capturing." },
-        "save_path": { "type": "string", "description": "Optional path to save the captured PNG." }
+        "image_path": {
+          "type": "string",
+          "description": "Regular local image file to return instead of capturing."
+        },
+        "image_url": {
+          "type": "string",
+          "description": "data:image/png;base64,... image to return instead of capturing."
+        },
+        "save_path": {
+          "type": "string",
+          "description": "Optional path to save the captured PNG."
+        },
+        "include_ocr": {
+          "type": "boolean",
+          "default": false,
+          "description": "Run local tesseract OCR on the image; reports ocr_available:false with a note when unavailable."
+        },
+        "ocr_lang": {
+          "type": "string",
+          "default": "eng",
+          "maxLength": 60,
+          "description": "Tesseract language(s), e.g. eng or eng+deu."
+        }
       },
       "additionalProperties": false
     }
@@ -27,10 +51,22 @@ const TOOLS_JSON: str = """
     "description": "Draw click-through annotations (mark, arrow, draw, clear) on the desktop overlay in pixel coordinates for the current view. Does not click, type or scroll. Dry-run by default; set live:true to draw (requires the server live opt-in).",
     "inputSchema": {
       "type": "object",
-      "required": ["actions"],
+      "required": [
+        "actions"
+      ],
       "properties": {
-        "actions": { "type": "array", "minItems": 1, "maxItems": 8, "items": { "type": "object" } },
-        "live": { "type": "boolean", "default": false }
+        "actions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object"
+          }
+        },
+        "live": {
+          "type": "boolean",
+          "default": false
+        }
       },
       "additionalProperties": false
     }
@@ -40,11 +76,26 @@ const TOOLS_JSON: str = """
     "description": "Validate and optionally execute desktop input actions (move, click, double_click, right_click, drag, scroll, type, key, wait) in pixel coordinates for the current view. Dry-run by default (live:false). live:true requires the server to be started with --allow-live and rejects destructive shortcuts; there is no way for a client to self-approve.",
     "inputSchema": {
       "type": "object",
-      "required": ["actions"],
+      "required": [
+        "actions"
+      ],
       "properties": {
-        "actions": { "type": "array", "minItems": 1, "maxItems": 8, "items": { "type": "object" } },
-        "goal": { "type": "string", "maxLength": 200 },
-        "live": { "type": "boolean", "default": false }
+        "actions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object"
+          }
+        },
+        "goal": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "live": {
+          "type": "boolean",
+          "default": false
+        }
       },
       "additionalProperties": false
     }
@@ -55,7 +106,125 @@ const TOOLS_JSON: str = """
     "inputSchema": {
       "type": "object",
       "properties": {
-        "clear": { "type": "boolean", "default": true }
+        "clear": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "desktop_locate",
+    "description": "Locate one UI target in the current view or a supplied PNG using the configured vision model. Returns strict validated JSON with normalized 0..1000 box, pixel bbox/center, confidence and description. Never injects input. With annotate:true and live:true on a server started with --allow-live, draws a mark annotation on the overlay; otherwise annotation is dry-run.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "target"
+      ],
+      "properties": {
+        "target": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "monitor": {
+          "type": [
+            "string",
+            "integer"
+          ],
+          "default": "primary"
+        },
+        "image_path": {
+          "type": "string",
+          "description": "Regular non-symlink PNG file (<= 10 MiB) instead of capturing."
+        },
+        "image_url": {
+          "type": "string",
+          "description": "data:image/png;base64,... (<= 10 MiB) instead of capturing."
+        },
+        "annotate": {
+          "type": "boolean",
+          "default": false
+        },
+        "live": {
+          "type": "boolean",
+          "default": false
+        },
+        "color": {
+          "type": "string",
+          "enum": [
+            "blue",
+            "red",
+            "green",
+            "amber",
+            "white",
+            "black"
+          ],
+          "default": "blue"
+        },
+        "label": {
+          "type": "string",
+          "maxLength": 100
+        }
+      },
+      "not": {
+        "required": [
+          "image_path",
+          "image_url"
+        ]
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "desktop_verify",
+    "description": "Read-only visual verification of an expected outcome against the current view or supplied PNG using the configured vision model. Returns strict validated JSON verdict verified/failed/uncertain with confidence and explanation. Optionally includes local OCR text boxes. Takes no desktop actions and never injects input.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "expected"
+      ],
+      "properties": {
+        "expected": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "context": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "monitor": {
+          "type": [
+            "string",
+            "integer"
+          ],
+          "default": "primary"
+        },
+        "include_ocr": {
+          "type": "boolean",
+          "default": false
+        },
+        "ocr_lang": {
+          "type": "string",
+          "default": "eng",
+          "maxLength": 60
+        },
+        "image_path": {
+          "type": "string",
+          "description": "Regular non-symlink PNG file (<= 10 MiB) instead of capturing."
+        },
+        "image_url": {
+          "type": "string",
+          "description": "data:image/png;base64,... (<= 10 MiB) instead of capturing."
+        }
+      },
+      "not": {
+        "required": [
+          "image_path",
+          "image_url"
+        ]
       },
       "additionalProperties": false
     }
@@ -170,7 +339,124 @@ fn parse_data_url(url: str) -> (str, Vec<u8>) fails { BadInput } {
     (mime, bytes)
 }
 
-fn meta_json(width: u64, height: u64, view: Region, backend: str, mime: str) -> str {
+const MCP_MAX_IMAGE_BYTES: u64 = 10_485_760u64
+
+struct McpViewImage {
+    png: Vec<u8>,
+    width: u64,
+    height: u64,
+    view: Region,
+    source: str,
+}
+
+fn mcp_load_config() -> Config needs { std.sys.Env, std.sys.Fs } fails { ToolError } {
+    let loaded: Config = try { load_config("", "", "", "")? } catch { BadInput { message } => fail tool_error("model provider is not configured: ${message}; set OPENAI_API_KEY (or OPENCODE_API_KEY/OPENROUTER_API_KEY/ANTHROPIC_API_KEY/GEMINI_API_KEY/DEEPSEEK_API_KEY) or BLOOD_DRIVE_* in the environment or .env") }
+    loaded
+}
+
+fn mcp_monitor(args: std.json.Value) -> str fails { BadInput } {
+    if mcp_get_owned(args, "monitor") is .Some(v) {
+        if v.as_str() is .Some(s) {
+            let t: str = s.trim().clone()
+            if t == "primary" || t == "0" { return "primary".clone() }
+            fail BadInput { message: "monitor '${t}' is not available (only primary is supported by this backend)" }
+        }
+        if v.as_u64() is .Some(n) {
+            if n == 0u64 { return "primary".clone() }
+            fail BadInput { message: "monitor index ${n} is not available (only primary/0 is supported by this backend)" }
+        }
+        if v.as_i64() is .Some(n) {
+            if n == 0i64 { return "primary".clone() }
+            fail BadInput { message: "monitor index ${n} is not available (only primary/0 is supported by this backend)" }
+        }
+        fail BadInput { message: "monitor must be a string id or integer index" }
+    }
+    "primary".clone()
+}
+
+fn mcp_ocr_lang(args: std.json.Value) -> str fails { BadInput } {
+    let raw: str = mcp_get_str(args, "ocr_lang") ?? "eng"
+    let lang: str = raw.trim().clone()
+    if !ocr_lang_valid(lang) { fail BadInput { message: "ocr_lang must be 1..60 chars of letters, digits, _, +, -, . or /" } }
+    lang
+}
+
+fn load_png_path(path: str) -> Vec<u8> needs { std.sys.Fs } fails { BadInput } {
+    if path.is_empty() { fail BadInput { message: "image_path is empty" } }
+    let lower: str = std.text.lower(path.clone())
+    if !lower.ends_with(".png") { fail BadInput { message: "image_path must be a .png file" } }
+    let raw_opt: Option<std.bytes.Bytes> = try { Option.Some(std.sys.Fs.read_regular_bounded_nofollow(path, MCP_MAX_IMAGE_BYTES)?) } catch { std.sys.IoError { .. } => Option.None }
+    if raw_opt is .None { fail BadInput { message: "could not read image_path (must be a regular non-symlink PNG file <= 10 MiB)" } }
+    let raw: std.bytes.Bytes = raw_opt ?? std.bytes.Bytes.new()
+    let data: Vec<u8> = raw.into_vec()
+    if png_dimensions(data) is .None { fail BadInput { message: "image_path is not a valid PNG" } }
+    data
+}
+
+fn load_png_url(url: str) -> Vec<u8> fails { BadInput } {
+    if url.len() > 14_500_000u64 { fail BadInput { message: "image_url is too large (max 10 MiB decoded PNG)" } }
+    let pair: (str, Vec<u8>) = parse_data_url(url)?
+    if pair.0 != "image/png" { fail BadInput { message: "image_url must use data:image/png;base64,..." } }
+    let data: Vec<u8> = pair.1
+    if data.len() > MCP_MAX_IMAGE_BYTES { fail BadInput { message: "image_url is too large (max 10 MiB decoded PNG)" } }
+    if png_dimensions(data) is .None { fail BadInput { message: "image_url is not a valid PNG" } }
+    data
+}
+
+fn mcp_precheck_image_args(args: std.json.Value) -> () needs { std.sys.Fs } fails { BadInput } {
+    let path_opt: Option<str> = mcp_get_str(args, "image_path")
+    let url_opt: Option<str> = mcp_get_str(args, "image_url")
+    if path_opt is .Some(_) && url_opt is .Some(_) { fail BadInput { message: "provide at most one of image_path or image_url" } }
+    if path_opt is .Some(path) {
+        if path.is_empty() { fail BadInput { message: "image_path is empty" } }
+        let lower: str = std.text.lower(path.clone())
+        if !lower.ends_with(".png") { fail BadInput { message: "image_path must be a .png file" } }
+        let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if !exists { fail BadInput { message: "could not read image_path (must be a regular non-symlink PNG file <= 10 MiB)" } }
+    }
+    if url_opt is .Some(url) {
+        if url.is_empty() { fail BadInput { message: "image_url is empty" } }
+    }
+    ()
+}
+
+fn mcp_load_view_image(args: std.json.Value, mut d: Driver) -> McpViewImage needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { ToolError, BadInput } {
+    let path_opt: Option<str> = mcp_get_str(args, "image_path")
+    let url_opt: Option<str> = mcp_get_str(args, "image_url")
+    if path_opt is .Some(_) && url_opt is .Some(_) { fail BadInput { message: "provide at most one of image_path or image_url" } }
+    if path_opt is .Some(path) {
+        let png: Vec<u8> = load_png_path(path)?
+        let info: PngInfo = png_dimensions_or(png, 0u64, 0u64)
+        return McpViewImage {
+            png,
+            width: info.width,
+            height: info.height,
+            view: full_region(info.width.to_f64(), info.height.to_f64()),
+            source: "image_path".clone(),
+        }
+    }
+    if url_opt is .Some(url) {
+        let png: Vec<u8> = load_png_url(url)?
+        let info: PngInfo = png_dimensions_or(png, 0u64, 0u64)
+        return McpViewImage {
+            png,
+            width: info.width,
+            height: info.height,
+            view: full_region(info.width.to_f64(), info.height.to_f64()),
+            source: "image_url".clone(),
+        }
+    }
+    let obs: Observation = d.observe()?
+    McpViewImage {
+        png: obs.png,
+        width: obs.width,
+        height: obs.height,
+        view: obs.view,
+        source: "capture".clone(),
+    }
+}
+
+fn meta_json(width: u64, height: u64, view: Region, backend: str, mime: str, ocr_opt: Option<OcrResult>) -> str {
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
     w.field_u64("width", width)
@@ -179,6 +465,9 @@ fn meta_json(width: u64, height: u64, view: Region, backend: str, mime: str) -> 
     w.field_str("backend", backend)
     w.key("view")
     write_view(mut w, view)
+    if ocr_opt is .Some(ocr) {
+        write_ocr_fields(mut w, ocr)
+    }
     w.end_object()
     w.finish()
 }
@@ -189,28 +478,30 @@ fn save_png(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { ToolError } 
 
 fn tool_observe(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { ToolError, BadInput } {
     let save_path: str = mcp_get_str(args, "save_path") ?? ""
-    if mcp_get_owned(args, "image_path") is .Some(v) {
-        let path: str = v.as_str() ?? ""
+    let include_ocr: bool = mcp_get_bool(args, "include_ocr") ?? false
+    let ocr_lang: str = mcp_ocr_lang(args)?
+    if mcp_get_str(args, "image_path") is .Some(path) {
         if path.is_empty() { fail BadInput { message: "image_path is empty" } }
         let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail tool_error("could not read ${path}") }
         let info: PngInfo = png_dimensions_or(bytes, 0, 0)
         let view: Region = full_region(info.width.to_f64(), info.height.to_f64())
+        let ocr_opt: Option<OcrResult> = if include_ocr { .Some(run_ocr(bytes.clone(), ocr_lang)) } else { .None }
         return ToolOutput {
-            text: meta_json(info.width, info.height, view, "image_path", "image/png"),
+            text: meta_json(info.width, info.height, view, "image_path", "image/png", ocr_opt),
             image_base64: base64_png(bytes),
             image_mime: "image/png",
             is_error: false,
         }
     }
-    if mcp_get_owned(args, "image_url") is .Some(v) {
-        let url: str = v.as_str() ?? ""
+    if mcp_get_str(args, "image_url") is .Some(url) {
         let pair: (str, Vec<u8>) = parse_data_url(url)?
         let mime: str = pair.0
         let bytes: Vec<u8> = pair.1
         let info: PngInfo = png_dimensions_or(bytes, 0, 0)
         let view: Region = full_region(info.width.to_f64(), info.height.to_f64())
+        let ocr_opt: Option<OcrResult> = if include_ocr { .Some(run_ocr(bytes.clone(), ocr_lang)) } else { .None }
         return ToolOutput {
-            text: meta_json(info.width, info.height, view, "image_url", mime),
+            text: meta_json(info.width, info.height, view, "image_url", mime, ocr_opt),
             image_base64: base64_png(bytes),
             image_mime: mime,
             is_error: false,
@@ -220,8 +511,9 @@ fn tool_observe(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.s
     if !save_path.is_empty() {
         save_png(save_path, obs.png.clone())?
     }
+    let ocr_opt: Option<OcrResult> = if include_ocr { .Some(run_ocr(obs.png.clone(), ocr_lang)) } else { .None }
     ToolOutput {
-        text: meta_json(obs.width, obs.height, obs.view, obs.backend, "image/png"),
+        text: meta_json(obs.width, obs.height, obs.view, obs.backend, "image/png", ocr_opt),
         image_base64: base64_png(obs.png),
         image_mime: "image/png",
         is_error: false,
@@ -350,7 +642,159 @@ fn tool_stop(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.
     output_text(w.finish())
 }
 
-fn run_tool(name: str, args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput } fails { ToolError, BadInput } {
+fn mcp_validate_color(color: str) -> bool {
+    color == "blue" || color == "red" || color == "green" || color == "amber" || color == "white" || color == "black"
+}
+
+fn mcp_truncate_label(text: str, limit: u64) -> str {
+    let t: str = text.trim().clone()
+    if t.len() <= limit { t } else { t[0..t.floor_char_boundary(limit)].clone() }
+}
+
+fn write_bbox(mut w: std.json.Writer, x: f64, y: f64, width: f64, height: f64) {
+    w.begin_object()
+    w.field_u64("x", x.round().to_u64())
+    w.field_u64("y", y.round().to_u64())
+    w.field_u64("width", width.round().to_u64())
+    w.field_u64("height", height.round().to_u64())
+    w.end_object()
+}
+
+fn write_norm_box(mut w: std.json.Writer, x: f64, y: f64, width: f64, height: f64) {
+    w.begin_object()
+    w.field_f64("x", x)
+    w.field_f64("y", y)
+    w.field_f64("width", width)
+    w.field_f64("height", height)
+    w.end_object()
+}
+
+fn write_usage(mut w: std.json.Writer, usage_in: u64, usage_out: u64) {
+    w.key("usage")
+    w.begin_object()
+    w.field_u64("input_tokens", usage_in)
+    w.field_u64("output_tokens", usage_out)
+    w.end_object()
+}
+
+fn tool_locate(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, http.Client } fails { ToolError, BadInput } {
+    let target_opt: Option<str> = mcp_get_str(args, "target")
+    if target_opt is .None { fail BadInput { message: "missing required string field: target" } }
+    let target: str = target_opt ?? ""
+    if target.trim().is_empty() { fail BadInput { message: "target must not be empty" } }
+    if target.len() > 500u64 { fail BadInput { message: "target is too long (max 500 chars)" } }
+    let _monitor: str = mcp_monitor(args)?
+    let annotate: bool = mcp_get_bool(args, "annotate") ?? false
+    let live: bool = mcp_get_bool(args, "live") ?? false
+    let color: str = mcp_get_str(args, "color") ?? "blue"
+    if !mcp_validate_color(color) { fail BadInput { message: "color must be blue, red, green, amber, white or black" } }
+    let label: str = mcp_get_str(args, "label") ?? ""
+    if label.len() > 100u64 { fail BadInput { message: "label is too long (max 100 chars)" } }
+    mcp_precheck_image_args(args)?
+    let cfg: Config = mcp_load_config()?
+    let img: McpViewImage = mcp_load_view_image(args, mut d)?
+    let img_w: u64 = img.width
+    let img_h: u64 = img.height
+    let view: Region = img.view
+    let source: str = img.source.clone()
+    let user_text: str = build_locate_user(target.clone(), img_w, img_h)
+    let reply: ProviderJsonReply = try { request_json(cfg.provider, LOCATE_SYSTEM_PROMPT, user_text, .Some(img.png), cfg.request_timeout_ms, 900u64)? } catch { ProviderError { message } => fail tool_error("locate provider error: ${message}") }
+    let parsed: LocatedTarget = try { parse_locate_reply(reply.value)? } catch { BadInput { message } => fail tool_error("invalid locate model reply: ${message}") }
+    let geom: LocateGeometry = locate_geometry(parsed, img_w, img_h)
+    let annotated: bool = false
+    let annotation_note: str = ""
+    if annotate {
+        if !parsed.found {
+            annotation_note = "annotation skipped: target not found".clone()
+        } else if live && d.allow_live {
+            let mark_label: str = if !label.trim().is_empty() { label.trim().clone() } else { mcp_truncate_label(target.clone(), 60u64) }
+            let mark: Action = Action.Mark {
+                x: geom.center_nx,
+                y: geom.center_ny,
+                label: mark_label,
+                color: color.clone(),
+            }
+            let failed_opt: Option<str> = try { d.annotate([mark])?; Option.None } catch { ToolError { message } => Option.Some(message) }
+            if failed_opt is .Some(message) { fail tool_error("locate annotation failed: ${message}") }
+            annotated = true
+        } else if live {
+            annotation_note = "annotation dry-run: server live opt-in required (--allow-live or BLOOD_DRIVE_MCP_ALLOW_LIVE=1)".clone()
+        } else {
+            annotation_note = "annotation dry-run: pass live:true with a server started with --allow-live to draw".clone()
+        }
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("found", parsed.found)
+    w.field_str("target", target)
+    w.field_str("description", parsed.description)
+    w.field_f64("confidence", parsed.confidence)
+    w.key("bbox")
+    write_bbox(mut w, geom.x, geom.y, geom.width, geom.height)
+    w.key("center")
+    w.begin_object()
+    w.field_u64("x", geom.center_x.round().to_u64())
+    w.field_u64("y", geom.center_y.round().to_u64())
+    w.end_object()
+    w.key("normalized")
+    write_norm_box(mut w, parsed.nx, parsed.ny, parsed.nw, parsed.nh)
+    w.key("view")
+    write_view(mut w, view)
+    w.key("image")
+    w.begin_object()
+    w.field_u64("width", img_w)
+    w.field_u64("height", img_h)
+    w.end_object()
+    w.field_str("monitor", "primary")
+    w.field_str("source", source)
+    w.field_bool("annotated", annotated)
+    if !annotation_note.is_empty() { w.field_str("annotation_note", annotation_note) }
+    write_usage(mut w, reply.usage_in, reply.usage_out)
+    w.end_object()
+    output_text(w.finish())
+}
+
+fn tool_verify(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, http.Client } fails { ToolError, BadInput } {
+    let expected_opt: Option<str> = mcp_get_str(args, "expected")
+    if expected_opt is .None { fail BadInput { message: "missing required string field: expected" } }
+    let expected: str = expected_opt ?? ""
+    if expected.trim().is_empty() { fail BadInput { message: "expected must not be empty" } }
+    if expected.len() > 2000u64 { fail BadInput { message: "expected is too long (max 2000 chars)" } }
+    let context: str = mcp_get_str(args, "context") ?? ""
+    if context.len() > 2000u64 { fail BadInput { message: "context is too long (max 2000 chars)" } }
+    let _monitor: str = mcp_monitor(args)?
+    let include_ocr: bool = mcp_get_bool(args, "include_ocr") ?? false
+    let ocr_lang: str = mcp_ocr_lang(args)?
+    mcp_precheck_image_args(args)?
+    let cfg: Config = mcp_load_config()?
+    let img: McpViewImage = mcp_load_view_image(args, mut d)?
+    let img_w: u64 = img.width
+    let img_h: u64 = img.height
+    let source: str = img.source.clone()
+    let ocr_opt: Option<OcrResult> = if include_ocr { .Some(run_ocr(img.png.clone(), ocr_lang)) } else { .None }
+    let user_text: str = build_verify_user(expected.clone(), context, img_w, img_h, ocr_opt.clone())
+    let reply: ProviderJsonReply = try { request_json(cfg.provider, VERIFY_SYSTEM_PROMPT, user_text, .Some(img.png), cfg.request_timeout_ms, 700u64)? } catch { ProviderError { message } => fail tool_error("verify provider error: ${message}") }
+    let parsed: VerifyVerdict = try { parse_verify_reply(reply.value)? } catch { BadInput { message } => fail tool_error("invalid verify model reply: ${message}") }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("verdict", parsed.verdict)
+    w.field_f64("confidence", parsed.confidence)
+    w.field_str("explanation", parsed.explanation)
+    w.field_str("expected", expected)
+    w.field_str("monitor", "primary")
+    w.field_str("source", source)
+    w.key("image")
+    w.begin_object()
+    w.field_u64("width", img_w)
+    w.field_u64("height", img_h)
+    w.end_object()
+    if ocr_opt is .Some(ocr) { write_ocr_fields(mut w, ocr) }
+    write_usage(mut w, reply.usage_in, reply.usage_out)
+    w.end_object()
+    output_text(w.finish())
+}
+
+fn run_tool(name: str, args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput, http.Client } fails { ToolError, BadInput } {
     if name == "desktop_status" {
         output_text(d.status_json())
     } else if name == "desktop_observe" {
@@ -361,13 +805,17 @@ fn run_tool(name: str, args: std.json.Value, mut d: Driver) -> ToolOutput needs 
         tool_act(args, mut d)?
     } else if name == "desktop_stop" {
         tool_stop(args, mut d)?
+    } else if name == "desktop_locate" {
+        tool_locate(args, mut d)?
+    } else if name == "desktop_verify" {
+        tool_verify(args, mut d)?
     } else {
         fail BadInput { message: "unknown tool: ${name}" }
     }
 }
 
 /// Handle one JSON-RPC/MCP message line. Returns "" for notifications.
-pub fn handle_mcp_line(text: str, mut d: Driver) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput } {
+pub fn handle_mcp_line(text: str, mut d: Driver) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput, http.Client } {
     let trimmed: str = text.trim().clone()
     if trimmed.is_empty() { return "" }
     let parsed: std.json.Value = try { std.json.Value.parse(trimmed)? } catch { std.json.Bad { .. } => return error_json("null", -32700, "Parse error") }
@@ -405,7 +853,7 @@ pub fn handle_mcp_line(text: str, mut d: Driver) -> str needs { std.sys.Process,
             .None => return error_json(id_json, -32602, "Invalid params: missing tool name"),
         }
         let args: std.json.Value = if mcp_get_owned(params, "arguments") is .Some(a) { a } else { std.json.Value.parse("{}") ?? .Null }
-        let known: bool = name == "desktop_status" || name == "desktop_observe" || name == "desktop_annotate" || name == "desktop_act" || name == "desktop_stop"
+        let known: bool = name == "desktop_status" || name == "desktop_observe" || name == "desktop_annotate" || name == "desktop_act" || name == "desktop_stop" || name == "desktop_locate" || name == "desktop_verify"
         if !known {
             return error_json(id_json, -32602, "Unknown tool: ${name}")
         }

@@ -1,0 +1,293 @@
+namespace blood_drive
+
+// Local OCR via the optional `tesseract` CLI. No network access and never any
+// provider key in argv/env overrides. The pure TSV parser is unit-tested with
+// synthetic input; a missing binary or language data is reported cleanly.
+
+pub struct OcrBox {
+    pub text: str,
+    pub x: u64,
+    pub y: u64,
+    pub width: u64,
+    pub height: u64,
+    pub confidence: f64,
+    pub nx: f64,
+    pub ny: f64,
+    pub nw: f64,
+    pub nh: f64,
+}
+
+pub struct OcrResult {
+    pub available: bool,
+    pub note: str,
+    pub boxes: Vec<OcrBox>,
+}
+
+struct OcrAcc {
+    page: u64,
+    block: u64,
+    par: u64,
+    line: u64,
+    text: str,
+    x0: u64,
+    y0: u64,
+    x1: u64,
+    y1: u64,
+    conf_sum: f64,
+    conf_n: u64,
+}
+
+fn ocr_parse_u64(text: str) -> Option<u64> {
+    try { Option.Some(std.num.parse_u64(text.trim())?) } catch { std.Malformed { .. } => Option.None, std.Overflow { .. } => Option.None }
+}
+
+fn ocr_parse_f64(text: str) -> Option<f64> {
+    try { Option.Some(std.num.parse_f64(text.trim())?) } catch { std.Malformed { .. } => Option.None }
+}
+
+pub fn ocr_lang_valid(lang: str) -> bool {
+    let l: str = lang.trim().clone()
+    if l.is_empty() || l.len() > 60 { return false }
+    if l.starts_with("-") { return false }
+    for i in 0..l.len() {
+        let b: u8 = l.byte(i)
+        let digit: bool = b >= 48u8 && b <= 57u8
+        let upper: bool = b >= 65u8 && b <= 90u8
+        let lower: bool = b >= 97u8 && b <= 122u8
+        let punct: bool = b == 43u8 || b == 45u8 || b == 95u8 || b == 46u8 || b == 47u8
+        if !(digit || upper || lower || punct) { return false }
+    }
+    true
+}
+
+/// Parse `tesseract <png> stdout -l <lang> tsv` output into line boxes.
+/// Words (level 5) are merged by page/block/paragraph/line; boxes are pixel
+/// rects plus 0..1000 normalized coordinates. Malformed rows are ignored.
+pub fn parse_tesseract_tsv(text: str, img_w: u64, img_h: u64) -> Vec<OcrBox> {
+    let accs: Vec<OcrAcc> = []
+    for raw_line in text.lines() {
+        let line_text: str = raw_line.trim().clone()
+        if line_text.is_empty() { continue }
+        let parts: Vec<str> = line_text.split("\t")
+        if parts.len() < 12 { continue }
+        let level_opt: Option<u64> = ocr_parse_u64(parts.get_cloned(0) ?? "")
+        if level_opt is .None { continue }
+        let level: u64 = level_opt ?? 0u64
+        if level != 5u64 { continue }
+        let page_opt: Option<u64> = ocr_parse_u64(parts.get_cloned(1) ?? "")
+        let block_opt: Option<u64> = ocr_parse_u64(parts.get_cloned(2) ?? "")
+        let par_opt: Option<u64> = ocr_parse_u64(parts.get_cloned(3) ?? "")
+        let line_opt: Option<u64> = ocr_parse_u64(parts.get_cloned(4) ?? "")
+        let left_opt: Option<u64> = ocr_parse_u64(parts.get_cloned(6) ?? "")
+        let top_opt: Option<u64> = ocr_parse_u64(parts.get_cloned(7) ?? "")
+        let width_opt: Option<u64> = ocr_parse_u64(parts.get_cloned(8) ?? "")
+        let height_opt: Option<u64> = ocr_parse_u64(parts.get_cloned(9) ?? "")
+        let conf_opt: Option<f64> = ocr_parse_f64(parts.get_cloned(10) ?? "")
+        if page_opt is .None || block_opt is .None || par_opt is .None || line_opt is .None || left_opt is .None || top_opt is .None || width_opt is .None || height_opt is .None || conf_opt is .None { continue }
+        let word: str = (parts.get_cloned(11) ?? "").trim().clone()
+        if word.is_empty() { continue }
+        let raw_conf: f64 = conf_opt ?? -1.0
+        if raw_conf < 0.0 { continue }
+        let conf: f64 = std.num.min(raw_conf, 100.0) / 100.0
+        let page: u64 = page_opt ?? 0u64
+        let block: u64 = block_opt ?? 0u64
+        let par: u64 = par_opt ?? 0u64
+        let line: u64 = line_opt ?? 0u64
+        let left: u64 = left_opt ?? 0u64
+        let top: u64 = top_opt ?? 0u64
+        let w: u64 = width_opt ?? 0u64
+        let h: u64 = height_opt ?? 0u64
+        let x1: u64 = left + w
+        let y1: u64 = top + h
+        let n: u64 = accs.len()
+        let matched: bool = false
+        if n > 0 && n < 300u64 {
+            let last_opt: Option<OcrAcc> = accs.get_cloned(n - 1)
+            if last_opt is .Some(last) {
+                if last.page == page && last.block == block && last.par == par && last.line == line {
+                    let merged_text: str = "${last.text} ${word}"
+                    let merged_x0: u64 = std.num.min(last.x0, left)
+                    let merged_y0: u64 = std.num.min(last.y0, top)
+                    let merged_x1: u64 = std.num.max(last.x1, x1)
+                    let merged_y1: u64 = std.num.max(last.y1, y1)
+                    let updated: OcrAcc = OcrAcc {
+                        page,
+                        block,
+                        par,
+                        line,
+                        text: merged_text,
+                        x0: merged_x0,
+                        y0: merged_y0,
+                        x1: merged_x1,
+                        y1: merged_y1,
+                        conf_sum: last.conf_sum + conf,
+                        conf_n: last.conf_n + 1u64,
+                    }
+                    let _ = try { accs.set(n - 1u64, updated)?; true } catch { std.NotFound { .. } => false }
+                    matched = true
+                }
+            }
+        }
+        if !matched {
+            if accs.len() >= 300u64 { continue }
+            accs.push(OcrAcc {
+                page,
+                block,
+                par,
+                line,
+                text: word,
+                x0: left,
+                y0: top,
+                x1,
+                y1,
+                conf_sum: conf,
+                conf_n: 1u64,
+            })
+        }
+    }
+    let boxes: Vec<OcrBox> = []
+    for i in 0..accs.len() {
+        if accs.get_cloned(i) is .Some(a) {
+            let bw: u64 = if a.x1 > a.x0 { a.x1 - a.x0 } else { 0u64 }
+            let bh: u64 = if a.y1 > a.y0 { a.y1 - a.y0 } else { 0u64 }
+            let conf: f64 = if a.conf_n > 0u64 { a.conf_sum / a.conf_n.to_f64() } else { 0.0 }
+            let nx: f64 = px_to_norm(a.x0.to_f64(), img_w.to_f64())
+            let ny: f64 = px_to_norm(a.y0.to_f64(), img_h.to_f64())
+            let nx2: f64 = px_to_norm(a.x1.to_f64(), img_w.to_f64())
+            let ny2: f64 = px_to_norm(a.y1.to_f64(), img_h.to_f64())
+            let nw: f64 = if nx2 > nx { nx2 - nx } else { 0.0 }
+            let nh: f64 = if ny2 > ny { ny2 - ny } else { 0.0 }
+            boxes.push(OcrBox {
+                text: a.text.clone(),
+                x: a.x0,
+                y: a.y0,
+                width: bw,
+                height: bh,
+                confidence: conf,
+                nx,
+                ny,
+                nw,
+                nh,
+            })
+        }
+    }
+    boxes
+}
+
+fn ocr_remove(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn ocr_short(text: str, limit: u64) -> str {
+    let t: str = text.trim().clone()
+    if t.len() <= limit { t } else { t[0..t.floor_char_boundary(limit)].clone() }
+}
+
+fn ocr_fail(note: str) -> OcrResult {
+    OcrResult { available: false, note: note.clone(), boxes: [] }
+}
+
+fn ocr_env_push(mut out: Vec<str>, name: str, fallback: str) needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) {
+        if !v.is_empty() {
+            out.push("${name}=${v}")
+        } else if !fallback.is_empty() {
+            out.push("${name}=${fallback}")
+        }
+    } else if !fallback.is_empty() {
+        out.push("${name}=${fallback}")
+    }
+}
+
+/// Explicit minimal environment for tesseract: no provider keys/secrets.
+fn ocr_safe_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    ocr_env_push(mut out, "PATH", "/usr/local/bin:/usr/bin:/bin")
+    ocr_env_push(mut out, "HOME", "")
+    ocr_env_push(mut out, "LANG", "")
+    ocr_env_push(mut out, "LC_ALL", "")
+    ocr_env_push(mut out, "TESSDATA_PREFIX", "")
+    out
+}
+
+/// Run tesseract locally on a PNG. Missing binary/language data is reported as
+/// `available:false` with a clear note instead of failing the caller.
+pub fn run_ocr(png: Vec<u8>, lang: str) -> OcrResult needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let dims_opt: Option<PngInfo> = png_dimensions(png)
+    if dims_opt is .None { return ocr_fail("local OCR requires a valid PNG image") }
+    let dims: PngInfo = dims_opt ?? PngInfo { width: 0u64, height: 0u64 }
+    let tess_opt: Option<str> = find_tool("tesseract")
+    if tess_opt is .None {
+        return ocr_fail("local OCR unavailable: tesseract not found in PATH (install tesseract-ocr and language data such as tesseract-ocr-eng)")
+    }
+    let tess: str = tess_opt ?? "tesseract".clone()
+    let tmp_dir: str = std.sys.temp_dir()
+    let sep: str = if tmp_dir.ends_with("/") { "" } else { "/" }
+    let tmp: str = "${tmp_dir}${sep}blood-drive-ocr-${std.sys.Clock.now()}.png"
+    let wrote: bool = try { std.sys.Fs.write(tmp.clone(), png)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote { return ocr_fail("local OCR unavailable: could not write temporary PNG") }
+    let cmd: std.sys.Command = std.sys.command(tess.clone())
+    std.sys.arg(mut cmd, tmp.clone())
+    std.sys.arg(mut cmd, "stdout")
+    std.sys.arg(mut cmd, "-l")
+    std.sys.arg(mut cmd, lang.trim())
+    std.sys.arg(mut cmd, "tsv")
+    cmd.env = .Some(ocr_safe_env())
+    std.sys.timeout(mut cmd, 15_000_000_000u64)
+    let run_opt: Option<std.sys.BytesOutput> = try { Option.Some(std.sys.run_bytes(cmd, 8_000_000u64)?) } catch { std.sys.IoError { .. } => Option.None }
+    ocr_remove(tmp)
+    if run_opt is .None { return ocr_fail("local OCR unavailable: could not run tesseract") }
+    let out: std.sys.BytesOutput = run_opt ?? std.sys.BytesOutput { status: .Unknown, stdout: [], stderr: [], timed_out: false, elapsed_ms: 0u64 }
+    if out.truncated { return ocr_fail("local OCR failed: tesseract output exceeded 8 MiB") }
+    let stderr_text: str = try { std.text.from_utf8(out.stderr.clone())? } catch { std.Malformed { .. } => "(non-UTF-8 stderr)" }
+    let code_opt: Option<u64> = .None
+    match out.status {
+        .Code { code } => code_opt = .Some(code.to_u64()),
+        .Signal { number } => return ocr_fail("local OCR failed: tesseract was killed by signal ${number}"),
+        .Unknown => return ocr_fail("local OCR failed: tesseract did not exit normally"),
+    }
+    let code: u64 = code_opt ?? 1u64
+    if code != 0u64 {
+        let detail: str = ocr_short(stderr_text.clone(), 240)
+        let low: str = std.text.lower(detail.clone())
+        let missing_lang: bool = low.contains("failed loading language") || low.contains("could not find traineddata") || low.contains("error opening data file") || low.contains("failed to load")
+        if missing_lang {
+            return ocr_fail("local OCR unavailable: tesseract language data '${lang.trim()}' is missing (install tesseract-ocr-${lang.trim()} or tesseract-ocr-all)"); 
+        }
+        if detail.is_empty() {
+            return ocr_fail("local OCR failed: tesseract exited with status ${code}")
+        }
+        return ocr_fail("local OCR failed: tesseract exited with status ${code}: ${detail}")
+    }
+    let stdout_text: str = try { std.text.from_utf8(out.stdout.clone())? } catch { std.Malformed { .. } => return ocr_fail("local OCR failed: tesseract wrote non-UTF-8 output") }
+    let boxes: Vec<OcrBox> = parse_tesseract_tsv(stdout_text, dims.width, dims.height)
+    OcrResult { available: true, note: "", boxes }
+}
+
+/// Append `ocr_available`/`ocr_note`/`ocr` fields to a JSON object writer.
+pub fn write_ocr_fields(mut w: std.json.Writer, ocr: OcrResult) {
+    w.field_bool("ocr_available", ocr.available)
+    if !ocr.note.is_empty() { w.field_str("ocr_note", ocr.note.clone()) }
+    w.key("ocr")
+    w.begin_array()
+    for i in 0..ocr.boxes.len() {
+        if ocr.boxes.get_cloned(i) is .Some(b) {
+            w.begin_object()
+            w.field_str("text", b.text)
+            w.field_u64("x", b.x)
+            w.field_u64("y", b.y)
+            w.field_u64("width", b.width)
+            w.field_u64("height", b.height)
+            w.field_f64("confidence", b.confidence)
+            w.key("normalized")
+            w.begin_object()
+            w.field_f64("x", b.nx)
+            w.field_f64("y", b.ny)
+            w.field_f64("width", b.nw)
+            w.field_f64("height", b.nh)
+            w.end_object()
+            w.end_object()
+        }
+    }
+    w.end_array()
+}

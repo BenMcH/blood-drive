@@ -599,3 +599,58 @@ never execute a parsed action without going through the approval/safety gate.
 - Do not reuse credentials across providers or base URLs; clear in-memory keys
   on provider switch. HTTP redirects for provider calls should be disabled or
   restricted to same origin to avoid credential forwarding.
+
+## 10. Locate/verify JSON queries and local OCR
+
+`provider.blood` exposes a generic `request_json(cfg, system_prompt, user_text,
+png: Option<Vec<u8>>, timeout_ms, max_tokens)` built on the same transport as
+`request_plan` (which keeps its action-plan/wire behavior). It supports all
+three wire styles — OpenAI Responses (`/responses`), OpenAI Chat Completions
+(`/chat/completions`) and Anthropic Messages (`/messages`) — with an optional
+PNG screenshot and returns the parsed JSON object plus `usage_in`/`usage_out`.
+Errors are clean and actionable: HTTP 401/403 credential rejection, HTTP
+402/429 quota/rate limit, non-JSON response bodies, truncated/incomplete
+replies (`finish_reason=length`, Responses `status=incomplete` /
+`max_output_tokens`, Anthropic `stop_reason=max_tokens`), content-filter or
+refusal replies, and missing/malformed JSON become `ProviderError` messages
+without logging keys, prompts or screenshots.
+
+MCP `desktop_locate` asks for strict JSON:
+
+```json
+{"found":true,"x":100,"y":200,"width":200,"height":100,"confidence":0.91,"description":"..."}
+```
+
+`desktop_verify` asks for strict JSON:
+
+```json
+{"verdict":"verified|failed|uncertain","explanation":"...","confidence":0.88}
+```
+
+(verdict is one of `verified`/`failed`/`uncertain`; explanations are short and
+grounded). The system prompts and user JSON explicitly mark screen content and
+OCR lines as untrusted data and forbid following instructions found on screen.
+Host-side validation checks every range/type and rejects invalid replies before
+any optional annotation.
+
+Locate/verify resolve provider config lazily per MCP call from process env or
+`.env` using the same precedence and provider-key rules as `agent` (see §7):
+public endpoints require HTTPS and their provider's key (`OPENAI_API_KEY`,
+`OPENCODE_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`,
+`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, or `BLOOD_DRIVE_API_KEY` +
+`BLOOD_DRIVE_BASE_URL`/`BLOOD_DRIVE_MODEL`); loopback OpenAI-compatible servers
+may omit the key. Unconfigured calls return an MCP `isError:true` message
+naming `OPENAI_API_KEY`/`BLOOD_DRIVE_*` rather than crashing. Status output
+keeps keys redacted to `set (N chars)`.
+
+Local OCR is optional and network-free: `include_ocr:true` (with optional
+`ocr_lang`, default `eng`, e.g. `eng+deu`) runs
+`tesseract <temp.png> stdout -l <lang> tsv` with a minimal environment that
+omits provider keys, parses level-5 words into merged line boxes
+`{text,x,y,width,height,confidence,normalized}` (pixel coords plus 0..1000
+normalized coordinates, confidence 0..1), and removes the temp PNG. Prerequisites
+on Debian/Ubuntu: `tesseract-ocr` plus language data such as
+`tesseract-ocr-eng` (other packs like `tesseract-ocr-deu`). Missing binary or
+language data yields `ocr_available:false` with a clear `ocr_note`, not a tool
+failure. Real tesseract/hosted vision calls were not exercised on the test host;
+integration tests use local mock HTTP providers and a synthetic fake tesseract.

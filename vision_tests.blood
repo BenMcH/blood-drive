@@ -1,0 +1,86 @@
+namespace blood_drive
+
+fn vt_fail_locate(text: str) -> bool {
+    let v: std.json.Value = std.json.Value.parse(text) ?? .Null
+    try { let _ = parse_locate_reply(v)?; false } catch { BadInput { .. } => true }
+}
+
+fn vt_fail_verify(text: str) -> bool {
+    let v: std.json.Value = std.json.Value.parse(text) ?? .Null
+    try { let _ = parse_verify_reply(v)?; false } catch { BadInput { .. } => true }
+}
+
+test "locate reply validation and pixel geometry" {
+    let good: str = "{\"found\":true,\"x\":100,\"y\":200,\"width\":200,\"height\":100,\"confidence\":0.92,\"description\":\"Save button\"}"
+    let v: std.json.Value = std.json.Value.parse(good) ?? .Null
+    let target: LocatedTarget = parse_locate_reply(v) ?? LocatedTarget { found: false, nx: 0.0, ny: 0.0, nw: 0.0, nh: 0.0, confidence: 0.0, description: "" }
+    assert target.found
+    assert target.nx == 100.0
+    assert target.confidence == 0.92
+    assert target.description == "Save button"
+    let geom: LocateGeometry = locate_geometry(target, 1001u64, 501u64)
+    assert geom.x == 100.0
+    assert geom.y == 100.0
+    assert geom.width == 200.0
+    assert geom.height == 50.0
+    assert geom.center_x == 200.0
+    assert geom.center_y == 125.0
+    let missing: str = "{\"found\":false,\"x\":0,\"y\":0,\"width\":0,\"height\":0,\"confidence\":0.1,\"description\":\"not visible\"}"
+    let vm: std.json.Value = std.json.Value.parse(missing) ?? .Null
+    let tm: LocatedTarget = parse_locate_reply(vm) ?? LocatedTarget { found: true, nx: 0.0, ny: 0.0, nw: 0.0, nh: 0.0, confidence: 0.0, description: "" }
+    assert !tm.found
+    assert vt_fail_locate("{\"found\":true,\"x\":1001,\"y\":0,\"width\":10,\"height\":10,\"confidence\":0.5,\"description\":\"x\"}")
+    assert vt_fail_locate("{\"found\":true,\"x\":10,\"y\":10,\"width\":0,\"height\":10,\"confidence\":0.5,\"description\":\"x\"}")
+    assert vt_fail_locate("{\"found\":true,\"x\":950,\"y\":10,\"width\":100,\"height\":10,\"confidence\":0.5,\"description\":\"x\"}")
+    assert vt_fail_locate("{\"found\":true,\"x\":10,\"y\":10,\"width\":10,\"height\":10,\"confidence\":1.5,\"description\":\"x\"}")
+    assert vt_fail_locate("{\"found\":true,\"x\":10,\"y\":10,\"width\":10,\"height\":10,\"confidence\":0.5}")
+    assert vt_fail_locate("{\"found\":true,\"x\":10,\"y\":10,\"width\":10,\"height\":10,\"confidence\":0.5,\"description\":\"x\"")
+    assert vt_fail_locate("[]")
+}
+
+test "verify reply validation" {
+    let ok: str = "{\"verdict\":\"verified\",\"explanation\":\"Save is visible\",\"confidence\":0.88}"
+    let v: std.json.Value = std.json.Value.parse(ok) ?? .Null
+    let parsed: VerifyVerdict = parse_verify_reply(v) ?? VerifyVerdict { verdict: "", explanation: "", confidence: 0.0 }
+    assert parsed.verdict == "verified"
+    assert parsed.explanation == "Save is visible"
+    assert parsed.confidence == 0.88
+    assert !vt_fail_verify("{\"verdict\":\"failed\",\"explanation\":\"Missing\",\"confidence\":0.7}")
+    assert !vt_fail_verify("{\"verdict\":\"uncertain\",\"explanation\":\"Blurred\",\"confidence\":0.2}")
+    assert vt_fail_verify("{\"verdict\":\"maybe\",\"explanation\":\"x\",\"confidence\":0.5}")
+    assert vt_fail_verify("{\"verdict\":\"verified\",\"explanation\":\"x\",\"confidence\":1.1}")
+    assert vt_fail_verify("{\"verdict\":\"verified\",\"confidence\":0.5}")
+    assert vt_fail_verify("{\"explanation\":\"x\",\"confidence\":0.5}")
+    assert vt_fail_verify("not json")
+}
+
+test "tesseract tsv parser merges lines and normalizes boxes" {
+    let tsv: str = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n5\t1\t1\t1\t1\t1\t10\t20\t40\t12\t90\tHello\n5\t1\t1\t1\t1\t2\t52\t20\t30\t12\t80\tworld\n5\t1\t1\t1\t2\t1\t10\t40\t60\t14\t70\tSecond line\n4\t1\t1\t1\t1\t0\t0\t0\t100\t100\t-1\t\n5\t1\t1\t1\t3\t1\t5\t5\t10\t10\t-1\tignored\nbad\trow\n"
+    let boxes: Vec<OcrBox> = parse_tesseract_tsv(tsv, 1001u64, 501u64)
+    assert boxes.len() == 2u64
+    let b0: OcrBox = boxes.get_cloned(0) ?? OcrBox { text: "", x: 0u64, y: 0u64, width: 0u64, height: 0u64, confidence: 0.0, nx: 0.0, ny: 0.0, nw: 0.0, nh: 0.0 }
+    assert b0.text == "Hello world"
+    assert b0.x == 10u64
+    assert b0.y == 20u64
+    assert b0.width == 72u64
+    assert b0.height == 12u64
+    assert (b0.confidence - 0.85).abs() < 0.0001
+    assert b0.nx == 10.0
+    assert b0.ny == 40.0
+    assert b0.nw == 72.0
+    assert b0.nh == 24.0
+    let b1: OcrBox = boxes.get_cloned(1) ?? OcrBox { text: "", x: 0u64, y: 0u64, width: 0u64, height: 0u64, confidence: 0.0, nx: 0.0, ny: 0.0, nw: 0.0, nh: 0.0 }
+    assert b1.text == "Second line"
+    assert b1.x == 10u64
+    assert b1.y == 40u64
+    assert b1.width == 60u64
+    assert b1.height == 14u64
+    assert (b1.confidence - 0.7).abs() < 0.0001
+    assert parse_tesseract_tsv("", 100u64, 100u64).len() == 0u64
+    assert ocr_lang_valid("eng")
+    assert ocr_lang_valid("eng+deu")
+    assert !ocr_lang_valid("")
+    assert !ocr_lang_valid("-l")
+    assert !ocr_lang_valid("eng;rm")
+    assert !ocr_lang_valid("eng xx")
+}

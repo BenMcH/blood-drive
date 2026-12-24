@@ -72,14 +72,14 @@ test "parse reply rejects bad json and bad plans" {
 
 test "provider request bodies carry the screenshot" {
     let img: str = "data:image/png;base64,AAAA"
-    let chat: std.json.Value = std.json.Value.parse(chat_body("m1", "sys", "user", img)) ?? .Null
+    let chat: std.json.Value = std.json.Value.parse(chat_body_full("m1", "sys", "user", img, 1400u64)) ?? .Null
     assert pjstr(chat, "model") == "m1"
     let msgs: std.json.Value = pj(chat, "messages")
     assert msgs.len() == 2
     assert pjstr(pji(msgs, 0), "role") == "system"
     let content: std.json.Value = pj(pji(msgs, 1), "content")
     assert pjstr(pj(pji(content, 1), "image_url"), "url") == img
-    let resp: std.json.Value = std.json.Value.parse(responses_body("m2", "sys", "user", img)) ?? .Null
+    let resp: std.json.Value = std.json.Value.parse(responses_body_full("m2", "sys", "user", img, 1400u64)) ?? .Null
     assert pjstr(resp, "instructions") == "sys"
     let input: std.json.Value = pj(resp, "input")
     let first: std.json.Value = pji(input, 0)
@@ -87,7 +87,7 @@ test "provider request bodies carry the screenshot" {
     let img_part: std.json.Value = pji(parts, 1)
     assert pjstr(img_part, "type") == "input_image"
     assert pjstr(img_part, "image_url") == img
-    let ant: std.json.Value = std.json.Value.parse(anthropic_body("m3", "sys", "user", "AAAA")) ?? .Null
+    let ant: std.json.Value = std.json.Value.parse(anthropic_body_full("m3", "sys", "user", "AAAA", 1400u64)) ?? .Null
     assert pjstr(ant, "system") == "sys"
     let am: std.json.Value = pj(ant, "messages")
     let am0: std.json.Value = pji(am, 0)
@@ -123,4 +123,48 @@ test "loopback url validation" {
     assert url_host_is_loopback("http://localhost/v1")
     assert !url_host_is_loopback("http://example.com/v1")
     assert !url_host_is_loopback("https://example.com/v1")
+}
+
+test "provider bodies support prompts without a screenshot" {
+    let chat: std.json.Value = std.json.Value.parse(chat_body_full("m1", "sys", "only text", "", 900u64)) ?? .Null
+    let msgs: std.json.Value = pj(chat, "messages")
+    let user: std.json.Value = pji(msgs, 1)
+    assert pjstr(user, "content") == "only text"
+    let resp: std.json.Value = std.json.Value.parse(responses_body_full("m2", "sys", "only text", "", 700u64)) ?? .Null
+    let input: std.json.Value = pj(resp, "input")
+    let parts: std.json.Value = pj(pji(input, 0), "content")
+    assert parts.len() == 1u64
+    assert pjstr(pji(parts, 0), "type") == "input_text"
+    let ant: std.json.Value = std.json.Value.parse(anthropic_body_full("m3", "sys", "only text", "", 600u64)) ?? .Null
+    let am: std.json.Value = pj(ant, "messages")
+    let ac: std.json.Value = pj(pji(am, 0), "content")
+    assert ac.len() == 1u64
+    assert pjstr(pji(ac, 0), "type") == "text"
+}
+
+test "provider rejects truncated and refused replies" {
+    let chat_len: std.json.Value = std.json.Value.parse("{\"choices\":[{\"finish_reason\":\"length\",\"message\":{\"content\":\"{\\\"found\\\":true}\"}}]}") ?? .Null
+    let chat_trunc: bool = try {
+        let _ = extract_content_for_style(.ChatCompletions, chat_len, "")?
+        false
+    } catch { ProviderError { message } => message.contains("truncated") }
+    assert chat_trunc
+    let chat_ref: std.json.Value = std.json.Value.parse("{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"\",\"refusal\":\"cannot help\"}}]}") ?? .Null
+    let chat_refused: bool = try {
+        let _ = extract_content_for_style(.ChatCompletions, chat_ref, "")?
+        false
+    } catch { ProviderError { message } => message.contains("refused") }
+    assert chat_refused
+    let resp_inc: std.json.Value = std.json.Value.parse("{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}") ?? .Null
+    let resp_trunc: bool = try {
+        let _ = extract_content_for_style(.Responses, resp_inc, "")?
+        false
+    } catch { ProviderError { message } => message.contains("max_output_tokens") }
+    assert resp_trunc
+    let ant_max: std.json.Value = std.json.Value.parse("{\"stop_reason\":\"max_tokens\",\"content\":[]}") ?? .Null
+    let ant_trunc: bool = try {
+        let _ = extract_content_for_style(.AnthropicMessages, ant_max, "")?
+        false
+    } catch { ProviderError { message } => message.contains("truncated") }
+    assert ant_trunc
 }
