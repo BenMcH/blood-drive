@@ -339,7 +339,7 @@ fn tool_act(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.P
     output_text(w.finish())
 }
 
-fn tool_stop(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process } fails { ToolError } {
+fn tool_stop(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
     let clear: bool = mcp_get_bool(args, "clear") ?? true
     d.stop(clear)?
     let w: std.json.Writer = std.json.Writer.new()

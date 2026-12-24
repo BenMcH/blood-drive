@@ -1,0 +1,195 @@
+namespace blood_drive
+
+test "windows backend selection and PowerShell detection" {
+    assert pick_capture(.Windows, .Windows, [], false, "") == "windows-powershell"
+    assert pick_capture(.Windows, .Windows, [], false, "custom") == "custom"
+    assert pick_input(.Windows, .Windows, [], false, false, "") == "windows-input"
+    assert pick_input(.Windows, .Windows, [], false, false, "override") == "override"
+    assert pick_overlay(.Windows, .Windows, "", "") == "windows-overlay"
+    assert pick_overlay(.Windows, .Windows, "", "none") == "none"
+    assert pick_capture(.Fake, .Fake, [], false, "") == "fake"
+    assert pick_input(.Fake, .Fake, [], false, false, "") == "fake"
+    assert pick_overlay(.Fake, .Fake, "", "") == "fake"
+
+    assert choose_powershell("", []) == "powershell.exe"
+    assert choose_powershell("C:/PS/pwsh.exe", ["powershell.exe"]) == "C:/PS/pwsh.exe"
+    assert choose_powershell("", ["pwsh"]) == "pwsh"
+    assert choose_powershell("", ["pwsh.exe", "powershell.exe"]) == "powershell.exe"
+    assert choose_powershell("", ["pwsh.exe"]) == "pwsh.exe"
+}
+
+test "windows PowerShell argv and capture argv" {
+    let argv: Vec<str> = windows_powershell_argv("pwsh", "helpers/windows/helper.ps1", ["a", "b"])
+    assert argv.len() == 10
+    assert (argv.get_cloned(0) ?? "") == "pwsh"
+    assert (argv.get_cloned(1) ?? "") == "-NoLogo"
+    assert (argv.get_cloned(2) ?? "") == "-NoProfile"
+    assert (argv.get_cloned(3) ?? "") == "-NonInteractive"
+    assert (argv.get_cloned(4) ?? "") == "-ExecutionPolicy"
+    assert (argv.get_cloned(5) ?? "") == "Bypass"
+    assert (argv.get_cloned(6) ?? "") == "-File"
+    assert (argv.get_cloned(7) ?? "") == "helpers/windows/helper.ps1"
+    assert (argv.get_cloned(8) ?? "") == "a"
+    assert (argv.get_cloned(9) ?? "") == "b"
+
+    let shot: Vec<str> = windows_capture_argv(
+        "powershell.exe",
+        "helpers/windows/bd-windows-capture.ps1",
+        .None,
+        "C:/Temp/shot.png",
+        false)
+    assert shot.len() == 10
+    assert (shot.get_cloned(0) ?? "") == "powershell.exe"
+    assert (shot.get_cloned(7) ?? "") == "helpers/windows/bd-windows-capture.ps1"
+    assert (shot.get_cloned(8) ?? "") == "--out"
+    assert (shot.get_cloned(9) ?? "") == "C:/Temp/shot.png"
+
+    let crop: Region = Region { x: 10.0, y: 20.0, width: 300.0, height: 400.0 }
+    let region_shot: Vec<str> = windows_capture_argv(
+        "powershell.exe",
+        "helpers/windows/bd-windows-capture.ps1",
+        .Some(crop),
+        "C:/Temp/crop.png",
+        false)
+    assert region_shot.len() == 12
+    assert (region_shot.get_cloned(8) ?? "") == "--out"
+    assert (region_shot.get_cloned(9) ?? "") == "C:/Temp/crop.png"
+    assert (region_shot.get_cloned(10) ?? "") == "--region"
+    assert (region_shot.get_cloned(11) ?? "") == "10,20,300,400"
+
+    let primary_shot: Vec<str> = windows_capture_argv(
+        "powershell.exe",
+        "helpers/windows/bd-windows-capture.ps1",
+        .None,
+        "C:/Temp/primary.png",
+        true)
+    assert primary_shot.len() == 11
+    assert (primary_shot.get_cloned(10) ?? "") == "--primary"
+
+    let hint: str = windows_capture_error_text("denied")
+    assert hint.contains("interactive desktop")
+    assert hint.contains("PowerShell")
+    assert windows_capture_error_text("").contains("interactive desktop")
+}
+
+test "windows input args map pixels and actions" {
+    let view: Region = Region { x: 100.0, y: 50.0, width: 1001.0, height: 501.0 }
+    let move_args: Vec<str> = windows_input_args(view, Action.Move { x: 500.0, y: 0.0 }) ?? []
+    assert move_args.len() == 3
+    assert (move_args.get_cloned(0) ?? "") == "move"
+    assert (move_args.get_cloned(1) ?? "") == "600"
+    assert (move_args.get_cloned(2) ?? "") == "50"
+
+    let move_argv: Vec<str> = windows_input_argv(
+        "powershell.exe",
+        "helpers/windows/bd-windows-input.ps1",
+        view,
+        Action.Move { x: 500.0, y: 0.0 }) ?? []
+    assert move_argv.len() == 11
+    assert (move_argv.get_cloned(7) ?? "") == "helpers/windows/bd-windows-input.ps1"
+    assert (move_argv.get_cloned(8) ?? "") == "move"
+    assert (move_argv.get_cloned(9) ?? "") == "600"
+    assert (move_argv.get_cloned(10) ?? "") == "50"
+
+    let click_args: Vec<str> = windows_input_args(view, Action.Click { x: 0.0, y: 1000.0, button: .Right, count: 2 }) ?? []
+    assert click_args.len() == 5
+    assert (click_args.get_cloned(0) ?? "") == "click"
+    assert (click_args.get_cloned(1) ?? "") == "100"
+    assert (click_args.get_cloned(2) ?? "") == "550"
+    assert (click_args.get_cloned(3) ?? "") == "right"
+    assert (click_args.get_cloned(4) ?? "") == "2"
+
+    let drag_args: Vec<str> = windows_input_args(view, Action.Drag { x: 0.0, y: 0.0, x2: 1000.0, y2: 1000.0, button: .Left, duration_ms: 5000 }) ?? []
+    assert drag_args.len() == 7
+    assert (drag_args.get_cloned(0) ?? "") == "drag"
+    assert (drag_args.get_cloned(3) ?? "") == "1100"
+    assert (drag_args.get_cloned(4) ?? "") == "550"
+    assert (drag_args.get_cloned(5) ?? "") == "left"
+    assert (drag_args.get_cloned(6) ?? "") == "3000"
+
+    let scroll_args: Vec<str> = windows_input_args(view, Action.Scroll { x: .None, y: .None, dx: 3.0, dy: -2.0 }) ?? []
+    assert scroll_args.len() == 3
+    assert (scroll_args.get_cloned(0) ?? "") == "scroll"
+    assert (scroll_args.get_cloned(1) ?? "") == "3"
+    assert (scroll_args.get_cloned(2) ?? "") == "-2"
+
+    let scroll_xy: Vec<str> = windows_input_args(view, Action.Scroll { x: .Some(500.0), y: .Some(1000.0), dx: 0.0, dy: 1.0 }) ?? []
+    assert scroll_xy.len() == 5
+    assert (scroll_xy.get_cloned(3) ?? "") == "600"
+    assert (scroll_xy.get_cloned(4) ?? "") == "550"
+
+    let type_args: Vec<str> = windows_input_args(view, Action.TypeText { text: "hello world" }) ?? []
+    assert type_args.len() == 2
+    assert (type_args.get_cloned(0) ?? "") == "type"
+    assert (type_args.get_cloned(1) ?? "") == "hello world"
+
+    let key_args: Vec<str> = windows_input_args(view, Action.Key { combo: "ctrl+shift+4" }) ?? []
+    assert key_args.len() == 2
+    assert (key_args.get_cloned(0) ?? "") == "key"
+    assert (key_args.get_cloned(1) ?? "") == "ctrl+shift+4"
+
+    assert windows_input_args(view, Action.Wait { ms: 5 }) is .None
+    assert windows_input_args(view, Action.Mark { x: 1.0, y: 2.0, label: "x", color: "blue" }) is .None
+    assert windows_input_argv("powershell.exe", "h.ps1", view, Action.Wait { ms: 5 }) is .None
+
+    let hint: str = windows_input_error_text("blocked")
+    assert hint.contains("UIPI")
+    assert windows_input_error_text("").contains("interactive desktop")
+}
+
+test "windows overlay commands and spawn argv" {
+    assert windows_overlay_command(Action.Mark { x: 500.0, y: 250.0, label: "target", color: "blue".clone() }) == .Some("mark 500 250 blue target\n")
+    assert windows_overlay_command(Action.Arrow { x: 10.0, y: 20.0, x2: 30.0, y2: 40.0 }) == .Some("arrow 10 20 30 40 blue\n")
+    let pts: Vec<(f64, f64)> = [(1.0, 2.0), (3.0, 4.0)]
+    assert windows_overlay_command(Action.Draw { points: pts, color: "red".clone() }) == .Some("draw red 1 2 3 4\n")
+    assert windows_overlay_command(Action.Clear) == .Some("clear\n")
+    assert windows_overlay_command(Action.Wait { ms: 10 }) is .None
+    assert windows_clean_label("a\nb\tc\rd") == "a b c d"
+
+    let spawn: Vec<str> = windows_overlay_spawn_argv(
+        "powershell.exe",
+        "helpers/windows/bd-windows-overlay.ps1",
+        "2500",
+        "C:/Temp/cmds.txt",
+        "C:/Temp/overlay.pid")
+    assert spawn.len() == 15
+    assert (spawn.get_cloned(0) ?? "") == "powershell.exe"
+    assert (spawn.get_cloned(4) ?? "") == "-STA"
+    assert (spawn.get_cloned(8) ?? "") == "helpers/windows/bd-windows-overlay.ps1"
+    assert (spawn.get_cloned(9) ?? "") == "--linger-ms"
+    assert (spawn.get_cloned(10) ?? "") == "2500"
+    assert (spawn.get_cloned(11) ?? "") == "--file"
+    assert (spawn.get_cloned(12) ?? "") == "C:/Temp/cmds.txt"
+    assert (spawn.get_cloned(13) ?? "") == "--pid-file"
+    assert (spawn.get_cloned(14) ?? "") == "C:/Temp/overlay.pid"
+}
+
+test "windows ax argv is bounded and validates JSON" {
+    let shallow: Vec<str> = windows_ax_argv("powershell.exe", "helpers/windows/bd-windows-ax.ps1", 0)
+    assert shallow.len() == 10
+    assert (shallow.get_cloned(0) ?? "") == "powershell.exe"
+    assert (shallow.get_cloned(7) ?? "") == "helpers/windows/bd-windows-ax.ps1"
+    assert (shallow.get_cloned(8) ?? "") == "--max-depth"
+    assert (shallow.get_cloned(9) ?? "") == "1"
+    let deep: Vec<str> = windows_ax_argv("powershell.exe", "helpers/windows/bd-windows-ax.ps1", 42)
+    assert (deep.get_cloned(9) ?? "") == "8"
+    let mid: Vec<str> = windows_ax_argv("powershell.exe", "helpers/windows/bd-windows-ax.ps1", 4)
+    assert (mid.get_cloned(9) ?? "") == "4"
+
+    assert windows_ax_is_json("{\"name\":\"root\",\"children\":[]}")
+    assert !windows_ax_is_json("not json")
+    assert !windows_ax_is_json("")
+}
+
+
+test "windows helper env clears secrets" {
+    assert windows_env_is_sensitive("BLOOD_DRIVE_API_KEY")
+    assert windows_env_is_sensitive("OPENAI_API_KEY")
+    assert windows_env_is_sensitive("OPENROUTER_TOKEN")
+    assert windows_env_is_sensitive("MY_SECRET")
+    assert windows_env_is_sensitive("AUTH_HEADER")
+    assert windows_env_is_sensitive("COOKIE_JAR")
+    assert !windows_env_is_sensitive("TEMP")
+    assert !windows_env_is_sensitive("PATH")
+    assert !windows_env_is_sensitive("SystemRoot")
+}

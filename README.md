@@ -14,8 +14,10 @@ Two ways to use the same engine:
 
 Linux (Wayland first, X11 supported) is implemented today. The macOS backend
 (`screencapture` capture, CoreGraphics event input, AppKit click-through
-overlay and a bounded Accessibility tree helper) is implemented behind the same
-platform layer but unverified on real macOS hardware; Windows is planned.
+overlay and a bounded Accessibility tree helper) and the Windows backend
+(PowerShell/.NET capture, `SendInput`/`SetCursorPos` input, WPF click-through
+overlay and a UIAutomation tree helper) are implemented behind the same
+platform layer but unverified on real macOS/Windows hardware.
 
 > Independent project. Inspired by OpenAI's Skydive announcement and by the
 > open-source [open-skydive](https://github.com/Valen-Team/open-skydive)
@@ -47,7 +49,11 @@ Verified on this repository's Ubuntu 24.04 test host:
 | macOS click-through overlay via AppKit helper | implemented; pure command/spawn tests on Linux; not run on macOS hardware |
 | macOS Accessibility tree dump (`ax` helper) | implemented (best effort); not run on macOS hardware |
 | macOS ScreenCaptureKit / AX streaming, multi-display union | planned |
-| Windows backend | planned |
+| Windows capture via PowerShell + System.Windows.Forms/System.Drawing helper | implemented; pure command tests on Linux; not run on Windows hardware |
+| Windows input via PowerShell + `SendInput`/`SetCursorPos` helper | implemented (UIPI/integrity error hints); pure mapping tests on Linux; not run on Windows hardware |
+| Windows click-through overlay via WPF helper (PID-file clear) | implemented; pure command/spawn tests on Linux; not run on Windows hardware |
+| Windows Accessibility tree dump (`ax` helper, UIAutomation) | implemented (best effort); not run on Windows hardware |
+| Windows Graphics Capture / multi-display DPI verification | planned / unverified |
 | Realtime voice / continuous video stream | planned |
 
 Read the research and design notes in [`docs/`](docs/):
@@ -63,6 +69,10 @@ Read the research and design notes in [`docs/`](docs/):
 - [`docs/MACOS.md`](docs/MACOS.md) — macOS permissions, native helper build,
   capture/input/overlay/AX mapping, supported features and honest verification
   status (unverified on macOS hardware).
+- [`docs/WINDOWS.md`](docs/WINDOWS.md) — Windows PowerShell/.NET helpers,
+  integrity-level/UIPI and DPI notes, capture/input/overlay/AX mapping,
+  environment overrides and honest verification status (unverified on Windows
+  hardware).
 - [`docs/MCP.md`](docs/MCP.md) — MCP boundary, tool schemas and reference notes.
 - [`docs/BLOOD_RECIPES.md`](docs/BLOOD_RECIPES.md) — verified Blood 0.0.19 API
   recipes used by this implementation.
@@ -95,6 +105,12 @@ Screen Recording and Accessibility permissions; see [`docs/MACOS.md`](docs/MACOS
 ```sh
 sh helpers/macos/build-helper.sh
 ```
+
+Windows helpers need no build step: they are PowerShell scripts under
+`helpers/windows/` invoked with `-NoProfile -NonInteractive -ExecutionPolicy
+Bypass -File` (per-process policy override) and compile small C# P/Invoke
+snippets with `Add-Type`. They require Windows PowerShell 5.1+ or PowerShell 7
+and an interactive desktop session; see [`docs/WINDOWS.md`](docs/WINDOWS.md).
 
 Optional `/dev/uinput` permission rule (lets a local user create the virtual
 pointer/keyboard without sudo; review the script first):
@@ -145,7 +161,12 @@ and input uses `xdotool`. Override the ladder with `BLOOD_DRIVE_CAPTURE`,
 `/usr/sbin/screencapture` and input/overlay/AX use the native helpers under
 `helpers/macos/` (set `BLOOD_DRIVE_MACOS_HELPER` /
 `BLOOD_DRIVE_MACOS_OVERLAY_HELPER` if needed; examples include
-`macos-screencapture`, `macos-cgevent`, `macos-overlay`).
+`macos-screencapture`, `macos-cgevent`, `macos-overlay`). On Windows, capture
+uses `windows-powershell`, input uses `windows-input` and overlay uses
+`windows-overlay` (PowerShell helpers under `helpers/windows/`; override
+`BLOOD_DRIVE_WINDOWS_POWERSHELL`, `BLOOD_DRIVE_WINDOWS_HELPER`,
+`BLOOD_DRIVE_WINDOWS_CAPTURE_HELPER`, `BLOOD_DRIVE_WINDOWS_OVERLAY_HELPER` or
+`BLOOD_DRIVE_WINDOWS_AX_HELPER` as needed; see [`docs/WINDOWS.md`](docs/WINDOWS.md)).
 
 ## Agent mode (bring your own tokens)
 
@@ -202,6 +223,9 @@ Precedence: CLI flags > process environment > `.env` (or
 | `BLOOD_DRIVE_DRY_RUN`, `BLOOD_DRIVE_GUIDE_ONLY` | `1` to enable |
 | `BLOOD_DRIVE_REGION` | `x,y,width,height` capture region in pixels |
 | `BLOOD_DRIVE_CAPTURE`, `BLOOD_DRIVE_INPUT`, `BLOOD_DRIVE_OVERLAY` | backend names |
+| `BLOOD_DRIVE_WINDOWS_POWERSHELL`, `BLOOD_DRIVE_WINDOWS_HELPER`, `BLOOD_DRIVE_WINDOWS_CAPTURE_HELPER`, `BLOOD_DRIVE_WINDOWS_OVERLAY_HELPER`, `BLOOD_DRIVE_WINDOWS_AX_HELPER` | Windows PowerShell/helper path overrides |
+| `BLOOD_DRIVE_WINDOWS_CAPTURE_PRIMARY` | `1` captures the primary display only on Windows (default full virtual screen) |
+| `BLOOD_DRIVE_PLATFORM` | `fake` or `windows` forced platform detection for tests/smoke runs |
 | `BLOOD_DRIVE_MCP_ALLOW_LIVE` | `1` to permit MCP `live:true` |
 | `BLOOD_DRIVE_OVERLAY_LINGER_MS` | how long annotations stay visible (default 4000) |
 
@@ -267,6 +291,7 @@ linux.blood       Linux capture/input/overlay backends
 portal.blood      portal helper client (JSON-lines over Unix socket, minimal env)
 linux_uinput.blood native /dev/uinput virtual absolute pointer + keyboard (FFI)
 macos.blood       macOS screencapture capture, CGEvent/overlay/AX helper dispatch
+windows.blood     Windows PowerShell capture/input/WPF overlay/UIA helper dispatch
 provider.blood    OpenAI Responses/Chat/Anthropic HTTP clients + prompts
 agent.blood       capture -> model -> approve -> execute loop
 mcp.blood         MCP schemas, tools and JSON-RPC dispatch
@@ -277,6 +302,10 @@ helpers/build-overlay.sh  builds helpers/bd-overlay
 helpers/macos/bd-macos-input.m    C CoreGraphics input + AX tree helper
 helpers/macos/bd-macos-overlay.m  ObjC AppKit click-through overlay helper
 helpers/macos/build-helper.sh     builds both macOS helpers on macOS
+helpers/windows/bd-windows-capture.ps1  PowerShell WinForms/System.Drawing screen capture
+helpers/windows/bd-windows-input.ps1    PowerShell Add-Type SendInput/SetCursorPos input
+helpers/windows/bd-windows-overlay.ps1  PowerShell WPF click-through overlay (PID-file clear)
+helpers/windows/bd-windows-ax.ps1       PowerShell UIAutomation tree dump
 scripts/          probes, mock provider, portal/agent/wayland end-to-end scripts, udev helper
 tests/            fake D-Bus portal + Python helper unit/integration tests
 ```
@@ -290,7 +319,7 @@ actions are scoped to that region; never expanded.
 
 ```sh
 BLOOD_CPU=generic blood check
-BLOOD_CPU=generic blood test        # 35 tests: types, config, MCP, provider, portal, macOS pure helpers
+BLOOD_CPU=generic blood test        # 41 tests: types, config, MCP, provider, portal, macOS + Windows pure helpers
 BLOOD_CPU=generic blood lint
 
 # Agent loop against a deterministic mock provider (fake desktop, no input)
@@ -312,12 +341,16 @@ sh scripts/portal-e2e.sh            # needs built ./blood-drive
 
 ## Roadmap / missing pieces
 
-1. **Live verification and hardening for the two new backends**: validate real
-   GNOME/KDE RemoteDesktop dialogs and a real PipeWire stream end-to-end, add
-   emergency-stop gating and optional restore-token persistence; validate the
-   macOS helpers on real macOS hardware (ScreenCaptureKit capture/streaming,
-   multi-display union and AX streaming remain future work).
-2. **Windows backend**: Windows Graphics Capture, SendInput, UIA.
+1. **Live verification and hardening**: validate real GNOME/KDE RemoteDesktop
+   dialogs and a real PipeWire stream end-to-end, add emergency-stop gating and
+   optional restore-token persistence; validate the macOS helpers on real macOS
+   hardware (ScreenCaptureKit capture/streaming, multi-display union and AX
+   streaming remain future work); validate the Windows PowerShell helpers on
+   real Windows hardware (capture/DPI/multi-monitor, `SendInput`/UIPI,
+   WPF overlay click-through, UIAutomation tree).
+2. **Windows hardening**: verify the implemented PowerShell/.NET backend on a
+   real Windows host, then add Windows Graphics Capture / streaming and
+   multi-display DPI-aligned overlay capture.
 3. **Live/Realtime mode**: stream frames (paced by screen change) and audio to
    OpenAI Realtime / Gemini Live with tool-call approval, as described in
    `docs/PROVIDERS.md` §4.
@@ -344,3 +377,11 @@ sh scripts/portal-e2e.sh            # needs built ./blood-drive
   are not passed) and its daemon socket is mode `0600`. Portal permissions are
   session-scoped; revoking or closing the portal dialog immediately revokes
   input and releases held buttons/keys.
+- Windows helpers run via PowerShell with `-NoProfile -NonInteractive
+  -ExecutionPolicy Bypass -File` (never a shell) and an environment overlay
+  that keeps only Windows/PowerShell runtime variables and blanks inherited
+  `BLOOD_DRIVE_*` and key/token/secret/password/auth/cookie variables; they
+  never log env or provider secrets. UIPI blocks synthetic input into elevated
+  target windows from a non-elevated helper, so run `blood-drive` at the same
+  integrity level as the target application. See
+  [`docs/WINDOWS.md`](docs/WINDOWS.md).

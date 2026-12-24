@@ -80,7 +80,7 @@ pub fn Driver.annotate(mut d: Driver, shapes: Vec<Action>) -> () needs { std.sys
     backend_annotate(d.info, d.view, shapes)?
 }
 
-pub fn Driver.stop(mut d: Driver, clear_overlay: bool) -> () needs { std.sys.Process } fails { ToolError } {
+pub fn Driver.stop(mut d: Driver, clear_overlay: bool) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
     d.stopped = true
     if clear_overlay {
         backend_stop_overlay(d.info)?

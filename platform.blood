@@ -13,6 +13,7 @@ pub fn tool_error(message: str) -> ToolError {
 pub enum PlatformKind {
     Linux,
     Macos,
+    Windows,
     Fake,
 }
 
@@ -22,6 +23,7 @@ pub enum SessionKind {
     X11,
     Headless,
     Macos,
+    Windows,
     Fake,
 }
 
@@ -47,7 +49,8 @@ fn exists_quiet(path: str) -> bool needs { std.sys.Fs } {
 pub fn find_tool(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     let path_var: str = std.sys.Env.var("PATH") ?? ""
     if path_var.is_empty() || name.is_empty() { return .None }
-    for dir in path_var.split(":") {
+    let separator: str = if std.os.windows() { ";" } else { ":" }
+    for dir in path_var.split(separator) {
         if dir.is_empty() { continue }
         let candidate: str = if dir.ends_with("/") { "${dir}${name}" } else { "${dir}/${name}" }
         if exists_quiet(candidate) { return .Some(candidate) }
@@ -71,7 +74,7 @@ pub fn find_tool_in(tools: Vec<str>, wants: Vec<str>) -> Option<str> {
 
 fn collect_tools() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let out: Vec<str> = []
-    for name in ["grim", "gnome-screenshot", "spectacle", "import", "ffmpeg", "wl-copy", "wl-paste", "xclip", "xdotool", "ydotool", "wtype", "dotool", "swaymsg", "hyprctl", "gdbus", "busctl", "python3", "gst-launch-1.0", "gst-inspect-1.0", "wlrctl", "kdotool", "qdbus"] {
+    for name in ["grim", "gnome-screenshot", "spectacle", "import", "ffmpeg", "wl-copy", "wl-paste", "xclip", "xdotool", "ydotool", "wtype", "dotool", "swaymsg", "hyprctl", "gdbus", "busctl", "python3", "gst-launch-1.0", "gst-inspect-1.0", "wlrctl", "kdotool", "qdbus", "powershell.exe", "powershell", "pwsh", "pwsh.exe"] {
         if find_tool(name) is .Some(_) { out.push(name.clone()) }
     }
     out
@@ -81,6 +84,7 @@ fn pick_capture(kind: PlatformKind, session_kind: SessionKind, tools: Vec<str>, 
     if !override.is_empty() && override != "auto" { return override.clone() }
     if kind == .Fake { return "fake".clone() }
     if kind == .Macos { return "macos-screencapture".clone() }
+    if kind == .Windows { return "windows-powershell".clone() }
     if session_kind == .Wayland {
         if has_tool(tools, "grim") { return "grim".clone() }
         if has_tool(tools, "python3") && has_dbus && has_tool(tools, "gst-inspect-1.0") { return "portal-stream".clone() }
@@ -105,6 +109,7 @@ fn pick_input(kind: PlatformKind, session_kind: SessionKind, tools: Vec<str>, ha
     if !override.is_empty() && override != "auto" { return override.clone() }
     if kind == .Fake { return "fake".clone() }
     if kind == .Macos { return "macos-cgevent".clone() }
+    if kind == .Windows { return "windows-input".clone() }
     if session_kind == .X11 {
         if has_tool(tools, "xdotool") { return "xdotool".clone() }
         return "xtest".clone()
@@ -124,6 +129,7 @@ fn pick_overlay(kind: PlatformKind, session_kind: SessionKind, desktop: str, ove
     if !override.is_empty() && override != "auto" { return override.clone() }
     if kind == .Fake { return "fake".clone() }
     if kind == .Macos { return "macos-overlay".clone() }
+    if kind == .Windows { return "windows-overlay".clone() }
     if session_kind == .X11 { return "x11".clone() }
     if session_kind == .Wayland {
         if desktop.contains("sway") || desktop.contains("hypr") || desktop.contains("wlroots") || desktop.contains("river") || desktop.contains("kde") || desktop.contains("plasma") {
@@ -136,14 +142,28 @@ fn pick_overlay(kind: PlatformKind, session_kind: SessionKind, desktop: str, ove
 
 /// Probe the current environment without capturing the screen or injecting input.
 pub fn detect_platform(capture_override: str, input_override: str, overlay_override: str) -> PlatformInfo needs { std.sys.Env, std.sys.Fs } {
-    let forced: str = std.sys.Env.var("BLOOD_DRIVE_PLATFORM") ?? ""
-    let kind: PlatformKind = if std.text.lower(forced.trim()) == "fake" { .Fake } else if std.os.macos() { .Macos } else { .Linux }
+    let forced: str = std.text.lower((std.sys.Env.var("BLOOD_DRIVE_PLATFORM") ?? "").trim())
+    let kind: PlatformKind = if forced == "fake" {
+        .Fake
+    } else if forced == "windows" {
+        .Windows
+    } else if forced == "macos" {
+        .Macos
+    } else if std.os.windows() {
+        .Windows
+    } else if std.os.macos() {
+        .Macos
+    } else {
+        .Linux
+    }
     let wayland_display: str = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
     let x11_display: str = std.sys.Env.var("DISPLAY") ?? ""
     let session_type: str = std.text.lower((std.sys.Env.var("XDG_SESSION_TYPE") ?? "").trim())
     let desktop: str = std.text.lower((std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "").trim())
     let session_kind: SessionKind = if kind == .Fake {
         .Fake
+    } else if kind == .Windows {
+        .Windows
     } else if kind == .Macos {
         .Macos
     } else if !wayland_display.is_empty() || session_type == "wayland" {
@@ -164,16 +184,30 @@ pub fn detect_platform(capture_override: str, input_override: str, overlay_overr
     let overlay_backend: str = pick_overlay(kind, session_kind, desktop, overlay_override)
     let notes: Vec<str> = []
     if kind == .Linux && session_kind == .Wayland {
-        if has_dbus && has_tool(tools, "python3") {
+        if has_dbus && has_tool(tools.clone(), "python3") {
             notes.push("portal helper: python3 + session D-Bus available (RemoteDesktop input, ScreenCast capture)")
         } else {
             notes.push("portal helper unavailable: needs python3 and a session D-Bus")
         }
-        if has_tool(tools, "gst-inspect-1.0") {
+        if has_tool(tools.clone(), "gst-inspect-1.0") {
             notes.push("portal stream: GStreamer CLI present (Python Gst bindings + pipewiresrc needed for live frames)")
         } else {
             notes.push("portal stream: GStreamer missing (portal capture uses Screenshot only)")
         }
+    }
+    if kind == .Windows {
+        let has_powershell: bool = has_tool(tools.clone(), "powershell.exe") || has_tool(tools.clone(), "powershell") || has_tool(tools.clone(), "pwsh") || has_tool(tools.clone(), "pwsh.exe")
+        if has_powershell {
+            notes.push("PowerShell detected: Windows helpers run with -NoProfile -NonInteractive -ExecutionPolicy Bypass -File")
+        } else {
+            notes.push("PowerShell not found on PATH: install Windows PowerShell 5.1+ or PowerShell 7 (or set BLOOD_DRIVE_WINDOWS_POWERSHELL)")
+        }
+        if exists_quiet(windows_capture_helper_path()) && exists_quiet(windows_input_helper_path()) && exists_quiet(windows_overlay_helper_path()) && exists_quiet(windows_ax_helper_path()) {
+            notes.push("Windows helper scripts present under helpers/windows/")
+        } else {
+            notes.push("Windows helper scripts missing at configured paths: run from the repo root or set BLOOD_DRIVE_WINDOWS_*_HELPER")
+        }
+        notes.push("Windows capture/input/overlay require an interactive desktop session (not a service/Session 0); UIPI blocks synthetic input into elevated windows from a non-elevated helper")
     }
     PlatformInfo {
         kind,
@@ -197,6 +231,7 @@ pub fn PlatformInfo.session_name(info: PlatformInfo) -> str {
         .X11 => "x11",
         .Headless => "headless",
         .Macos => "macos",
+        .Windows => "windows",
         .Fake => "fake",
     }
 }
@@ -205,6 +240,7 @@ pub fn PlatformInfo.kind_name(info: PlatformInfo) -> str {
     match info.kind {
         .Linux => "linux",
         .Macos => "macos",
+        .Windows => "windows",
         .Fake => "fake",
     }
 }

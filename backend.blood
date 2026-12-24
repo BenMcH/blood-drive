@@ -21,7 +21,13 @@ pub fn backend_capture(info: PlatformInfo, crop: Option<Region>, override: str) 
         return CaptureResult { png: tiny_png(), width: w, height: h, backend: "fake".clone() }
     }
     if name == "none" || name == "unsupported" {
+        if info.kind == .Windows {
+            fail tool_error("no supported Windows capture backend (PowerShell with System.Windows.Forms/System.Drawing and an interactive desktop session are required)")
+        }
         fail tool_error("no supported screen capture backend (install grim on wlroots, gnome-screenshot/spectacle, or run on X11 with ImageMagick/ffmpeg)")
+    }
+    if info.kind == .Windows || name == "windows-powershell" {
+        return windows_capture(name, crop)?
     }
     if info.kind == .Macos || name == "macos-screencapture" {
         return macos_capture(name, crop)?
@@ -33,7 +39,13 @@ pub fn backend_execute(info: PlatformInfo, view: Region, action: Action) -> () n
     let name: str = info.input_backend.clone()
     if name == "fake" { return () }
     if name == "none" || name == "unsupported" {
+        if info.kind == .Windows {
+            fail tool_error("no supported Windows input backend (PowerShell SendInput helper and an interactive desktop session are required)")
+        }
         fail tool_error("no supported input backend (need xdotool on X11, or ydotool/dotool/uinput on Wayland)")
+    }
+    if info.kind == .Windows || name == "windows-input" {
+        return windows_execute(name, view, action)?
     }
     if info.kind == .Macos || name == "macos-cgevent" {
         return macos_execute(name, view, action)?
@@ -45,7 +57,13 @@ pub fn backend_annotate(info: PlatformInfo, view: Region, actions: Vec<Action>) 
     let name: str = info.overlay_backend.clone()
     if name == "fake" { return () }
     if name == "none" || name == "unsupported" {
+        if info.kind == .Windows {
+            fail tool_error("no supported Windows overlay backend (PowerShell + WPF click-through overlay helper required)")
+        }
         fail tool_error("no overlay backend for this compositor (Wayland overlay needs layer-shell on KDE/sway/Hyprland; GNOME is not supported)")
+    }
+    if info.kind == .Windows || name == "windows-overlay" {
+        return windows_annotate(name, view, actions)?
     }
     if info.kind == .Macos || name == "macos-overlay" {
         return macos_annotate(name, view, actions)?
@@ -53,8 +71,12 @@ pub fn backend_annotate(info: PlatformInfo, view: Region, actions: Vec<Action>) 
     linux_annotate(name, view, actions)?
 }
 
-pub fn backend_stop_overlay(info: PlatformInfo) -> () needs { std.sys.Process } fails { ToolError } {
+pub fn backend_stop_overlay(info: PlatformInfo) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
     if info.overlay_backend == "fake" || info.overlay_backend == "none" { return () }
+    if info.kind == .Windows || info.overlay_backend == "windows-overlay" {
+        windows_overlay_clear()
+        return ()
+    }
     if info.kind == .Macos || info.overlay_backend == "macos-overlay" {
         macos_overlay_clear()
         return ()

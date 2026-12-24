@@ -1,0 +1,433 @@
+namespace blood_drive
+
+// Windows desktop backend: PowerShell/.NET helpers under helpers/windows/ for
+// screen capture (System.Windows.Forms + System.Drawing), SendInput/SetCursorPos
+// input, a WPF click-through overlay and a best-effort UIAutomation tree dump.
+// Commands are invoked directly via argv (never through a shell) and never
+// carry provider keys on argv. The helper scripts inherit the process
+// environment; they do not inspect or log provider variables.
+
+const WINDOWS_CAPTURE_HELPER_DEFAULT: str = "helpers/windows/bd-windows-capture.ps1"
+const WINDOWS_INPUT_HELPER_DEFAULT: str = "helpers/windows/bd-windows-input.ps1"
+const WINDOWS_OVERLAY_HELPER_DEFAULT: str = "helpers/windows/bd-windows-overlay.ps1"
+const WINDOWS_AX_HELPER_DEFAULT: str = "helpers/windows/bd-windows-ax.ps1"
+
+fn windows_short_err(text: str) -> str {
+    let t: str = text.trim().clone()
+    if t.len() > 200 { t[0..t.floor_char_boundary(200)].clone() } else { t.clone() }
+}
+
+fn windows_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+fn windows_env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) && !v.trim().is_empty() { v.trim().clone() } else { fallback.clone() }
+}
+
+pub fn windows_capture_helper_path() -> str needs { std.sys.Env } {
+    windows_env_or("BLOOD_DRIVE_WINDOWS_CAPTURE_HELPER", WINDOWS_CAPTURE_HELPER_DEFAULT)
+}
+
+pub fn windows_input_helper_path() -> str needs { std.sys.Env } {
+    windows_env_or("BLOOD_DRIVE_WINDOWS_HELPER", WINDOWS_INPUT_HELPER_DEFAULT)
+}
+
+pub fn windows_overlay_helper_path() -> str needs { std.sys.Env } {
+    windows_env_or("BLOOD_DRIVE_WINDOWS_OVERLAY_HELPER", WINDOWS_OVERLAY_HELPER_DEFAULT)
+}
+
+pub fn windows_ax_helper_path() -> str needs { std.sys.Env } {
+    windows_env_or("BLOOD_DRIVE_WINDOWS_AX_HELPER", WINDOWS_AX_HELPER_DEFAULT)
+}
+
+fn windows_temp_dir() -> str needs { std.sys.Env } {
+    let temp: str = windows_env_or("TEMP", "")
+    if !temp.is_empty() { return temp }
+    let tmp: str = windows_env_or("TMP", "")
+    if !tmp.is_empty() { return tmp }
+    ".".clone()
+}
+
+fn windows_temp_file(prefix: str, suffix: str) -> str needs { std.sys.Env, std.sys.Clock } {
+    "${windows_temp_dir()}/${prefix}-${std.sys.Clock.now()}${suffix}"
+}
+
+pub fn windows_overlay_pid_path() -> str needs { std.sys.Env } {
+    "${windows_temp_dir()}/blood-drive-windows-overlay.pid"
+}
+
+/// Choose the PowerShell executable from an explicit override or detected tool
+/// names. Windows PowerShell 5.1 (`powershell.exe`) is preferred over pwsh when
+/// both are present because it ships with supported Windows desktops.
+pub fn choose_powershell(override: str, tools: Vec<str>) -> str {
+    let trimmed: str = override.trim().clone()
+    if !trimmed.is_empty() { return trimmed }
+    if has_tool(tools.clone(), "powershell.exe") { return "powershell.exe".clone() }
+    if has_tool(tools.clone(), "powershell") { return "powershell".clone() }
+    if has_tool(tools.clone(), "pwsh") { return "pwsh".clone() }
+    if has_tool(tools, "pwsh.exe") { return "pwsh.exe".clone() }
+    "powershell.exe".clone()
+}
+
+pub fn windows_powershell() -> str needs { std.sys.Env, std.sys.Fs } {
+    let override: str = std.sys.Env.var("BLOOD_DRIVE_WINDOWS_POWERSHELL") ?? ""
+    if !override.trim().is_empty() { return override.trim().clone() }
+    let tools: Vec<str> = []
+    for name in ["powershell.exe", "powershell", "pwsh", "pwsh.exe"] {
+        if find_tool(name) is .Some(_) { tools.push(name.clone()) }
+    }
+    choose_powershell("", tools)
+}
+
+/// Build argv for `powershell -File <script> <script_args...>`. `-File` runs
+/// the helper without a shell and passes every argument literally; the process
+/// execution policy is bypassed only for this helper invocation.
+pub fn windows_powershell_argv(powershell: str, script: str, script_args: Vec<str>) -> Vec<str> {
+    let argv: Vec<str> = [
+        powershell.clone(),
+        "-NoLogo".clone(),
+        "-NoProfile".clone(),
+        "-NonInteractive".clone(),
+        "-ExecutionPolicy".clone(),
+        "Bypass".clone(),
+        "-File".clone(),
+        script.clone(),
+    ]
+    for a in script_args { argv.push(a.clone()) }
+    argv
+}
+
+pub fn windows_env_is_sensitive(name: str) -> bool {
+    let upper: str = std.text.upper(name.clone())
+    upper.contains("KEY")
+        || upper.contains("TOKEN")
+        || upper.contains("SECRET")
+        || upper.contains("PASSWORD")
+        || upper.contains("CREDENTIAL")
+        || upper.contains("AUTH")
+        || upper.contains("COOKIE")
+        || upper.starts_with("BLOOD_DRIVE_")
+}
+
+/// Explicit environment overlay for PowerShell helper processes: keep the
+/// Windows/PowerShell runtime variables they need, and blank out provider keys,
+/// tokens, secrets and BLOOD_DRIVE_* variables so helpers never receive secrets.
+pub fn windows_helper_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for name in ["SystemRoot", "SystemDrive", "windir", "ComSpec", "PATH", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "HOMEDRIVE", "HOMEPATH", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS", "SESSIONNAME"] {
+        if std.sys.Env.var(name) is .Some(v) { out.push("${name}=${v}") }
+    }
+    let vars: Vec<(str, str)> = std.sys.Env.vars()
+    for i in 0..vars.len() {
+        let pair: (str, str) = vars.get_cloned(i) ?? ("".clone(), "".clone())
+        if windows_env_is_sensitive(pair.0.clone()) { out.push("${pair.0}=") }
+    }
+    out.push("POWERSHELL_TELEMETRY_OPTOUT=1".clone())
+    out.push("DOTNET_CLI_TELEMETRY_OPTOUT=1".clone())
+    out
+}
+
+fn windows_env_flag(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            let l: str = std.text.lower(v.trim())
+            l == "1" || l == "true" || l == "yes" || l == "on"
+        },
+        .None => false,
+    }
+}
+
+fn windows_run_argv(argv: Vec<str>, timeout_ns: u64, limit: u64) -> std.sys.BytesOutput needs { std.sys.Process, std.sys.Env } fails { ToolError } {
+    if argv.is_empty() { fail tool_error("empty command") }
+    let program: str = argv.get_cloned(0) ?? ""
+    let cmd: std.sys.Command = std.sys.command(program.clone())
+    for i in 1..argv.len() {
+        if argv.get_cloned(i) is .Some(a) { std.sys.arg(mut cmd, a) }
+    }
+    std.sys.timeout(mut cmd, timeout_ns)
+    cmd.env = .Some(windows_helper_env())
+    let out: std.sys.BytesOutput = try { std.sys.run_bytes(cmd, limit)? } catch { std.sys.IoError { .. } => fail tool_error("could not run ${program}; PowerShell is required (install Windows PowerShell 5.1+ or PowerShell 7, or set BLOOD_DRIVE_WINDOWS_POWERSHELL)") }
+    match out.status {
+        .Code { code } => if code != 0 {
+            let err_text: str = try { std.text.from_utf8(out.stderr.clone())? } catch { std.Malformed { .. } => "(non-UTF-8 stderr)" }
+            let detail: str = windows_short_err(err_text)
+            if detail.is_empty() {
+                fail tool_error("${program} exited with status ${code}")
+            } else {
+                fail tool_error("${program} exited with status ${code}: ${detail}")
+            }
+        },
+        .Signal { number } => fail tool_error("${program} was killed by signal ${number}"),
+        .Unknown => fail tool_error("${program} did not exit normally"),
+    }
+    if out.truncated { fail tool_error("${program} output exceeded ${limit} bytes") }
+    out
+}
+
+fn windows_run_ok(argv: Vec<str>, timeout_ns: u64) needs { std.sys.Process, std.sys.Env } fails { ToolError } {
+    let _ = windows_run_argv(argv, timeout_ns, 1_048_576u64)?
+    ()
+}
+
+fn windows_capture_error_text(detail: str) -> str {
+    let d: str = detail.trim().clone()
+    if d.is_empty() {
+        "Windows capture failed; PowerShell with System.Windows.Forms/System.Drawing and an interactive desktop session are required (not a Windows service/Session 0)"
+    } else {
+        "Windows capture failed (${d}); PowerShell with System.Windows.Forms/System.Drawing and an interactive desktop session are required (not a Windows service/Session 0)"
+    }
+}
+
+/// Build the capture helper argv. Without `--region`/`--primary` the helper
+/// captures the union of all displays (`SystemInformation.VirtualScreen`).
+pub fn windows_capture_argv(powershell: str, helper: str, crop: Option<Region>, path: str, primary: bool) -> Vec<str> {
+    let script_args: Vec<str> = ["--out".clone(), path.clone()]
+    if crop is .Some(r) {
+        script_args.push("--region".clone())
+        script_args.push("${r.x.round().to_i64()},${r.y.round().to_i64()},${r.width.round().to_i64()},${r.height.round().to_i64()}")
+    } else if primary {
+        script_args.push("--primary".clone())
+    }
+    windows_powershell_argv(powershell, helper, script_args)
+}
+
+pub fn windows_capture(name: str, crop: Option<Region>) -> CaptureResult needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
+    if name != "windows-powershell" { fail tool_error("unsupported Windows capture backend: ${name}") }
+    let helper: str = windows_capture_helper_path()
+    if !windows_exists(helper.clone()) {
+        fail tool_error("Windows capture helper not found at ${helper} (expected ${WINDOWS_CAPTURE_HELPER_DEFAULT}; set BLOOD_DRIVE_WINDOWS_CAPTURE_HELPER or run from the repo root)")
+    }
+    let powershell: str = windows_powershell()
+    let tmp: str = windows_temp_file("blood-drive-windows", ".png")
+    let primary: bool = windows_env_flag("BLOOD_DRIVE_WINDOWS_CAPTURE_PRIMARY")
+    let argv: Vec<str> = windows_capture_argv(powershell, helper, crop, tmp.clone(), primary)
+    let _out: std.sys.BytesOutput = try { windows_run_argv(argv, 20_000_000_000u64, 1_048_576u64)? } catch { ToolError { message } => fail tool_error(windows_capture_error_text(message)) }
+    let png: Vec<u8> = try { std.sys.Fs.read(tmp.clone())? } catch { std.sys.IoError { .. } => fail tool_error(windows_capture_error_text("output file was not written")) }
+    let removed: bool = try { std.sys.Fs.remove(tmp.clone())?; true } catch { std.sys.IoError { .. } => false }
+    let _ = removed
+    let dims: Option<PngInfo> = png_dimensions(png)
+    if dims is .None { fail tool_error(windows_capture_error_text("output was not a valid PNG")) }
+    let info: PngInfo = dims ?? PngInfo { width: 0u64, height: 0u64 }
+    CaptureResult { png, width: info.width, height: info.height, backend: "windows-powershell".clone() }
+}
+
+fn windows_px(value: f64) -> str {
+    "${value.round().to_i64()}"
+}
+
+/// Build helper script arguments for one normalized action against a captured
+/// view. Returns .None for actions that do not need the input helper.
+pub fn windows_input_args(view: Region, action: Action) -> Option<Vec<str>> {
+    match action {
+        .Move { x, y } => {
+            let p: (f64, f64) = view_to_global_px(view, x, y)
+            .Some(["move".clone(), windows_px(p.0), windows_px(p.1)])
+        },
+        .Click { x, y, button, count } => {
+            let p: (f64, f64) = view_to_global_px(view, x, y)
+            let times: u64 = std.num.clamp(count, 1u64, 3u64)
+            .Some(["click".clone(), windows_px(p.0), windows_px(p.1), button.name(), "${times}"])
+        },
+        .Drag { x, y, x2, y2, button, duration_ms } => {
+            let p: (f64, f64) = view_to_global_px(view, x, y)
+            let q: (f64, f64) = view_to_global_px(view, x2, y2)
+            let dur: u64 = std.num.min(duration_ms, 3000u64)
+            .Some(["drag".clone(), windows_px(p.0), windows_px(p.1), windows_px(q.0), windows_px(q.1), button.name(), "${dur}"])
+        },
+        .Scroll { x, y, dx, dy } => {
+            let argv: Vec<str> = ["scroll".clone(), windows_px(dx), windows_px(dy)]
+            if x is .Some(xv) && y is .Some(yv) {
+                let p: (f64, f64) = view_to_global_px(view, xv, yv)
+                argv.push(windows_px(p.0))
+                argv.push(windows_px(p.1))
+            }
+            .Some(argv)
+        },
+        .TypeText { text } => .Some(["type".clone(), text.clone()]),
+        .Key { combo } => .Some(["key".clone(), combo.clone()]),
+        _ => .None,
+    }
+}
+
+pub fn windows_input_argv(powershell: str, helper: str, view: Region, action: Action) -> Option<Vec<str>> {
+    match windows_input_args(view, action) {
+        .Some(script_args) => .Some(windows_powershell_argv(powershell, helper, script_args)),
+        .None => .None,
+    }
+}
+
+fn windows_input_error_text(detail: str) -> str {
+    let d: str = detail.trim().clone()
+    let base: str = if d.is_empty() {
+        "Windows input failed"
+    } else {
+        "Windows input failed (${d})"
+    };
+    "${base}; an interactive desktop session is required, and Windows UIPI blocks synthetic input into elevated target windows when the helper is not elevated (run blood-drive at the same integrity level as the target)"
+}
+
+pub fn windows_execute(name: str, view: Region, action: Action) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
+    if action is .Wait {
+        match action { .Wait { ms } => std.time.sleep(std.time.millis(std.num.min(ms, 3000u64).to_i64())), _ => () }
+        return ()
+    }
+    if name != "windows-input" { fail tool_error("unsupported Windows input backend: ${name}") }
+    let has_args: bool = match windows_input_args(view, action.clone()) {
+        .Some(_) => true,
+        .None => false,
+    }
+    if !has_args { return () }
+    let helper: str = windows_input_helper_path()
+    if !windows_exists(helper.clone()) {
+        fail tool_error("Windows input helper not found at ${helper} (expected ${WINDOWS_INPUT_HELPER_DEFAULT}; set BLOOD_DRIVE_WINDOWS_HELPER or run from the repo root)")
+    }
+    let powershell: str = windows_powershell()
+    let argv: Vec<str> = windows_input_argv(powershell, helper, view, action) ?? []
+    let _out: std.sys.BytesOutput = try { windows_run_argv(argv, 8_000_000_000u64, 1_048_576u64)? } catch { ToolError { message } => fail tool_error(windows_input_error_text(message)) }
+    ()
+}
+
+fn windows_clean_label(label: str) -> str {
+    let out: str = std.text.replace(std.text.replace(std.text.replace(label.clone(), "\n", " "), "\r", " "), "\t", " ")
+    if out.len() > 120 { out[0..out.floor_char_boundary(120)].clone() } else { out }
+}
+
+/// Overlay annotation command line in the same format as helpers/bd-overlay.c:
+/// coordinates are normalized 0..1000 over the overlay bounds.
+pub fn windows_overlay_command(a: Action) -> Option<str> {
+    match a {
+        .Mark { x, y, label, color } => .Some("mark ${x.round().to_i64()} ${y.round().to_i64()} ${color} ${windows_clean_label(label)}\n"),
+        .Arrow { x, y, x2, y2 } => .Some("arrow ${x.round().to_i64()} ${y.round().to_i64()} ${x2.round().to_i64()} ${y2.round().to_i64()} blue\n"),
+        .Draw { points, color } => {
+            let line: str = "draw ${color}"
+            for p in points { line.push(" ${p.0.round().to_i64()} ${p.1.round().to_i64()}") }
+            line.push("\n")
+            .Some(line)
+        },
+        .Clear => .Some("clear\n"),
+        _ => .None,
+    }
+}
+
+/// Detached overlay argv. The Windows helper uses WPF/Win32 and exits after
+/// `--linger-ms`; `--pid-file` lets `windows_overlay_clear` terminate only the
+/// helper process (never every PowerShell process).
+pub fn windows_overlay_spawn_argv(powershell: str, helper: str, linger_ms: str, cmd_file: str, pid_file: str) -> Vec<str> {
+    let argv: Vec<str> = [
+        powershell.clone(),
+        "-NoLogo".clone(),
+        "-NoProfile".clone(),
+        "-NonInteractive".clone(),
+        "-STA".clone(),
+        "-ExecutionPolicy".clone(),
+        "Bypass".clone(),
+        "-File".clone(),
+        helper.clone(),
+        "--linger-ms".clone(),
+        linger_ms.clone(),
+        "--file".clone(),
+        cmd_file.clone(),
+        "--pid-file".clone(),
+        pid_file.clone(),
+    ]
+    argv
+}
+
+fn windows_spawn_detached(argv: Vec<str>) -> () needs { std.sys.Process, std.sys.Env } fails { ToolError } {
+    if argv.is_empty() { fail tool_error("empty command") }
+    let program: str = argv.get_cloned(0) ?? ""
+    let cmd: std.sys.Command = std.sys.command(program.clone())
+    for i in 1..argv.len() {
+        if argv.get_cloned(i) is .Some(a) { std.sys.arg(mut cmd, a) }
+    }
+    cmd.env = .Some(windows_helper_env())
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let child: std.sys.IoChild = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => fail tool_error("could not start Windows overlay helper; PowerShell is required (install Windows PowerShell 5.1+ or PowerShell 7, or set BLOOD_DRIVE_WINDOWS_POWERSHELL)") }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(pid) => { let _ = pid; () },
+        .Err(e) => {
+            let std.sys.IoDetachError { child, error } = e
+            let _ = error
+            child.abort()
+            fail tool_error("could not detach Windows overlay helper")
+        },
+    }
+}
+
+fn windows_kill_overlays() needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let pid_file: str = windows_overlay_pid_path()
+    let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(pid_file.clone())?) } catch { std.sys.IoError { .. } => Option.None, std.Malformed { .. } => Option.None }
+    if text is .Some(t) {
+        let trimmed: str = t.trim().clone()
+        if !trimmed.is_empty() {
+            let killed: bool = try { windows_run_ok(["taskkill".clone(), "/PID".clone(), trimmed.clone(), "/F".clone()], 5_000_000_000u64)?; true } catch { ToolError { .. } => false }
+            let _ = killed
+        }
+    }
+    let removed: bool = try { std.sys.Fs.remove(pid_file.clone())?; true } catch { std.sys.IoError { .. } => false }
+    let _ = removed
+    ()
+}
+
+pub fn windows_overlay_clear() needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    windows_kill_overlays()
+}
+
+pub fn windows_annotate(name: str, view: Region, actions: Vec<Action>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
+    if name != "windows-overlay" { fail tool_error("unsupported Windows overlay backend: ${name}") }
+    let helper: str = windows_overlay_helper_path()
+    if !windows_exists(helper.clone()) {
+        fail tool_error("Windows overlay helper not found at ${helper} (expected ${WINDOWS_OVERLAY_HELPER_DEFAULT}; set BLOOD_DRIVE_WINDOWS_OVERLAY_HELPER or run from the repo root)")
+    }
+    let cmds: str = ""
+    let had_clear: bool = false
+    for i in 0..actions.len() {
+        let a: Action = actions.get_cloned(i) ?? Action.Clear
+        if a is .Clear { had_clear = true }
+        if windows_overlay_command(a) is .Some(line) { cmds.push(line) }
+    }
+    if had_clear { windows_kill_overlays() }
+    let has_draw: bool = cmds.contains("mark ") || cmds.contains("arrow ") || cmds.contains("draw ")
+    if !has_draw { return () }
+    let cmd_file: str = windows_temp_file("blood-drive-windows-overlay", ".txt")
+    let _ = try { std.sys.write_text(cmd_file.clone(), cmds)? } catch { std.sys.IoError { .. } => fail tool_error("could not write Windows overlay command file") }
+    let linger: str = std.sys.Env.var("BLOOD_DRIVE_OVERLAY_LINGER_MS") ?? "4000"
+    let powershell: str = windows_powershell()
+    let pid_file: str = windows_overlay_pid_path()
+    let spawn: Vec<str> = windows_overlay_spawn_argv(powershell, helper, linger, cmd_file, pid_file)
+    windows_spawn_detached(spawn)?
+}
+
+pub fn windows_ax_argv(powershell: str, helper: str, max_depth: u64) -> Vec<str> {
+    let depth: u64 = std.num.clamp(max_depth, 1u64, 8u64)
+    windows_powershell_argv(powershell, helper, ["--max-depth".clone(), "${depth}".clone()])
+}
+
+pub fn windows_ax_is_json(text: str) -> bool {
+    try { let _ = std.json.Value.parse(text)?; true } catch { std.json.Bad { .. } => false }
+}
+
+/// Dump the foreground window's UIAutomation tree as JSON (bounded depth 1..8,
+/// at most 2000 nodes). Best effort; requires an interactive desktop session.
+pub fn windows_ax_dump(max_depth: u64) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+    let helper: str = windows_ax_helper_path()
+    if !windows_exists(helper.clone()) {
+        fail tool_error("Windows AX helper not found at ${helper} (expected ${WINDOWS_AX_HELPER_DEFAULT}; set BLOOD_DRIVE_WINDOWS_AX_HELPER or run from the repo root)")
+    }
+    let powershell: str = windows_powershell()
+    let argv: Vec<str> = windows_ax_argv(powershell, helper, max_depth)
+    let out: std.sys.BytesOutput = windows_run_argv(argv, 15_000_000_000u64, 8_000_000u64)?
+    let text: str = try { std.text.from_utf8(out.stdout.clone())? } catch { std.Malformed { .. } => fail tool_error("Windows AX helper returned non-UTF-8 output") }
+    if !windows_ax_is_json(text.clone()) {
+        fail tool_error("Windows AX helper returned invalid JSON; ensure an interactive desktop session is available")
+    }
+    text
+}
