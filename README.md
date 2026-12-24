@@ -29,9 +29,10 @@ Verified on this repository's Ubuntu 24.04 test host:
 
 | Piece | State |
 | --- | --- |
-| MCP stdio server (newline JSON + Content-Length) | works; 8 tool schemas + protocol tests |
+| MCP stdio server (newline JSON + Content-Length) | works; 11 tool schemas + protocol tests |
 | OpenAI Responses / Chat Completions / Anthropic wire formats | works; live 401 checks + mock-provider end-to-end loop + locate/verify mock integration |
-| `desktop_locate` / `desktop_verify` MCP tools | implemented; strict JSON validation + bbox/center geometry unit-tested; Chat/Responses/Anthropic mock-provider integration green; real paid vision calls not made here |
+| `desktop_locate` / `desktop_verify` / `desktop_decide` MCP tools | implemented; strict JSON validation + geometry/typed-answer validation unit-tested; Chat/Responses/Anthropic mock-provider integration green (decide includes text-only/capture/supplied PNG); real paid vision calls not made here |
+| Async `agent_run` / `agent_poll` MCP tasks | implemented; detached `blood-drive agent` subprocess with private `0700`/`0600` state+log, redacted progress/usage/actions, TTL cleanup and dry-run/guide-only/live approval-policy tests on fake desktop; loopback bridge intentionally omitted (direct stdio MCP) |
 | Local OCR (tesseract TSV) | implemented; parser unit-tested + synthetic fake-tesseract integration; `tesseract` binary not installed on this host so real OCR is unverified |
 | Screenshot redaction (solid/blur, env/CLI/MCP) | works; pure-Blood PNG codec + safety tests |
 | Secret-like typed-text safety floor | works; agent asks/refuses, MCP live rejects; redacted history/errors |
@@ -300,6 +301,8 @@ Precedence: CLI flags > process environment > `.env` (or
 | `BLOOD_DRIVE_REDACT_MODE` | `solid` (default, opaque black) or `blur` |
 | `BLOOD_DRIVE_AUDIT_LOG` | optional JSONL audit log path (`0600`, redacted fields, no images/prompts/keys) |
 | `BLOOD_DRIVE_STATE_DIR` | private state dir for `undo.json` (default `.blood-drive`) |
+| `BLOOD_DRIVE_TASK_DIR` | async task state/log dir override (default `${XDG_STATE_HOME:-~/.local/state}/blood-drive/tasks`) |
+| `BLOOD_DRIVE_TASK_TTL_SECONDS` | stale task file cleanup age in seconds (default `604800`, 7 days) |
 | `BLOOD_DRIVE_CAPTURE`, `BLOOD_DRIVE_INPUT`, `BLOOD_DRIVE_OVERLAY` | backend names |
 | `BLOOD_DRIVE_WINDOWS_POWERSHELL`, `BLOOD_DRIVE_WINDOWS_HELPER`, `BLOOD_DRIVE_WINDOWS_CAPTURE_HELPER`, `BLOOD_DRIVE_WINDOWS_OVERLAY_HELPER`, `BLOOD_DRIVE_WINDOWS_AX_HELPER` | Windows PowerShell/helper path overrides |
 | `BLOOD_DRIVE_WINDOWS_CAPTURE_PRIMARY` | `1` captures the primary display only on Windows (default full virtual screen) |
@@ -343,6 +346,9 @@ Tools:
 | `desktop_stop` | mark stopped, clear overlay (and shut down the overlay daemon), release held portal input |
 | `desktop_locate` | locate a target with the configured vision model; strict validated JSON with normalized 0..1000 box, pixel bbox/center, confidence, description; optional dry-run/live overlay mark; never injects input |
 | `desktop_verify` | read-only verification of `expected` against the current/supplied PNG using the configured vision model; returns `verified`/`failed`/`uncertain` + confidence/explanation; optional local OCR; never acts |
+| `desktop_decide` | ask 1–8 typed questions (`predicate`, `choice`, `score`, `bbox`) about text, a captured/supplied PNG or both (`include_screen`); returns strict validated answers with confidence/reason/usage; never acts or annotates |
+| `agent_run` | start an async capture→model→action loop in a detached background `blood-drive agent`; returns `task_id` immediately; dry-run by default, live needs `live:true` + server `--allow-live`, host approval policy applies |
+| `agent_poll` | read task status (`queued|running|done|failed|stopped`), step, redacted actions, exit code, summary, bounded redacted log tail and usage; refuses invalid/traversal/symlink task ids |
 
 Safety model:
 
@@ -370,6 +376,26 @@ Safety model:
 - Local OCR writes a temporary PNG, runs `tesseract ... stdout -l <lang> tsv`
   with a minimal environment (no provider keys), removes the PNG, and reports
   `ocr_available:false` plus a note when the binary or language data is missing.
+- `desktop_decide` frames screen/text as untrusted data, validates every
+  answer locally (all questions once, value type/ranges, listed choice, bbox
+  bounds, confidence 0..1) and never injects input or draws. Text-only calls
+  omit screen capture unless `include_screen:true`; explicit `image_path`/
+  `image_url` always attaches (supplied PNGs are redacted when redaction
+  regions are configured).
+- `agent_run`/`agent_poll` write task state/log under
+  `${BLOOD_DRIVE_TASK_DIR:-${XDG_STATE_HOME:-~/.local/state}/blood-drive/tasks}`
+  (dirs `0700`, files `0600`, symlinks refused, stale files cleaned after
+  `BLOOD_DRIVE_TASK_TTL_SECONDS`, default 7 days). Goals/actions/errors/logs
+  are redacted; keys and images are never written. Background tasks have no
+  interactive stdin, so live `ask`/`smart` approval prompts deny
+  approval-required actions (task fails cleanly); `BLOOD_DRIVE_APPROVAL=auto`
+  is needed for live consequential actions. `blood-drive stop` stops a task at
+  its next check; missing provider config fails the task with `config error`
+  instead of requiring a key at MCP startup. Goal text is passed in child argv
+  (avoid secrets in goals).
+- No loopback bridge: direct stdio MCP replaces open-skydive's optional
+  `127.0.0.1` + bearer-token bridge, avoiding an extra listening port, token
+  and discovery file while keeping approval/dry-run/stop policy in one process.
 - Tool errors return `{isError:true, content:[{type:"text", ...}]}`; protocol
   errors use JSON-RPC error codes (`-32700`, `-32600`, `-32601`, `-32602`).
 
@@ -420,8 +446,9 @@ stop.blood        emergency stop marker polling and marker write
 stream.blood      adaptive frame hash/skip, 8-digit frameTag footer, frameId validation, tagged-y mapping
 realtime.blood    OpenAI Realtime session.update/items/tool schema, event parser, tool outcomes
 live.blood        `blood-drive live` CLI/session loop, approval queue, audio probe, EOF/signal stop
-agent.blood       capture -> model -> approve -> execute loop + audit/secret floor + stop checks
-mcp.blood         MCP schemas, tools and JSON-RPC dispatch (locate/verify/OCR, undo, stop)
+agent.blood       capture -> model -> approve -> execute loop + audit/secret floor + stop checks + task state updates
+tasks.blood       async MCP task ids/paths/private 0700/0600 state+log, spawn/detach, redaction, poll report, TTL cleanup
+mcp.blood         MCP schemas, tools and JSON-RPC dispatch (locate/verify/decide/OCR, undo, stop, agent tasks)
 transport.blood   stdio line/framing loop
 helpers/bd-overlay.c   C Wayland layer-shell + cairo persistent click-through overlay daemon
 helpers/bd-x11-overlay.c  C X11 override-redirect + XShape + cairo persistent click-through overlay daemon
@@ -441,7 +468,7 @@ helpers/windows/bd-windows-input.ps1    PowerShell Add-Type SendInput/SetCursorP
 helpers/windows/bd-windows-overlay.ps1  PowerShell WPF click-through overlay (PID-file clear)
 helpers/windows/bd-windows-ax.ps1       PowerShell UIAutomation tree dump
 scripts/          probes, mock provider(s), mock Realtime WS server, portal/agent/wayland/x11-overlay/live/stop e2e scripts, udev helper
-tests/            fake D-Bus portal, Python helper and MCP locate/verify/OCR integration tests
+tests/            fake D-Bus portal, Python helper and MCP locate/verify/decide/OCR + async task integration tests
 safety_tests.blood unit tests for redaction, secret policy, undo, audit and perms
 ```
 
@@ -463,6 +490,12 @@ sh scripts/e2e_fake_agent.sh
 # MCP locate/verify/OCR integration against local mock vision providers
 # (Chat, Responses, Anthropic; synthetic tesseract, no network/paid keys)
 python3 tests/test_mcp_vision.py
+
+# MCP desktop_decide typed questions across Chat/Responses/Anthropic (mock provider)
+python3 tests/test_mcp_decide.py
+
+# MCP async agent_run/agent_poll tasks (fake desktop + mock provider)
+python3 tests/test_mcp_agent_tasks.py
 
 # Live/Realtime text mode against a local mock WebSocket server (fake desktop):
 # session lifecycle, tool execution, stale frameId rejection, default dry-run, EOF
@@ -522,6 +555,13 @@ sh scripts/portal-e2e.sh            # needs built ./blood-drive
    beyond the built-in high-confidence patterns, and undo for typing/clicks
    (only last-scroll undo is reliably reversible today). See
    [`docs/SAFETY.md`](docs/SAFETY.md) for the current threat model and limits.
+7. **MCP parity follow-ups**: `desktop_decide`, async `agent_run`/`agent_poll`,
+   private task state/logs and direct-stdio MCP are implemented (loopback
+   bridge intentionally not implemented: no extra port/token surface). Still
+   verify hosted vision providers for decide, add real host approval UI or
+   policy for non-interactive background tasks, consider per-task cancellation
+   RPCs beyond emergency stop/TTL cleanup, and keep task-state format versioned
+   if more runner backends are added.
 
 ## Security notes
 
@@ -542,6 +582,15 @@ sh scripts/portal-e2e.sh            # needs built ./blood-drive
   explicit approval in agent `ask`/`smart` mode and is refused in `auto`/MCP
   live mode. Normal UI text such as "password field" is not blocked; see
   `docs/SAFETY.md` for false-positive/negative limits.
+- `desktop_decide` sends only the requested text/questions and (when attached)
+  the screenshot to the configured provider; text-only calls avoid screen
+  upload unless `include_screen:true`. Async `agent_run` tasks run the same
+  capture/provider loop in a detached child with a whitelisted environment;
+  task state/logs are private (`0700`/`0600`), redacted, bounded and never
+  include keys or images. Background tasks have no interactive approval
+  prompts: use dry-run/guide-only, or set `BLOOD_DRIVE_APPROVAL=auto` only when
+  you accept live actions under the remaining safety floor. Goal text appears
+  in child argv; avoid secrets in goals.
 - Do not put API keys in argv; use env or a private `.env`. Never commit `.env`.
   `doctor`/startup warn on group/world-readable `.env`/config/audit files and
   symlinked secret files; config loading refuses symlinked `.env` files.

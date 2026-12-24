@@ -1,0 +1,139 @@
+namespace blood_drive
+
+test "tasks task id validation rejects traversal" {
+    assert task_id_valid("t12345678-abcdef01")
+    assert task_id_valid("abcdefgh")
+    assert task_id_valid("task-1234")
+    assert !task_id_valid("")
+    assert !task_id_valid("short")
+    assert !task_id_valid("../etc/passwd")
+    assert !task_id_valid("abc/defgh")
+    assert !task_id_valid("ABC-12345678")
+    assert !task_id_valid("task_12345678")
+    assert !task_id_valid("task.12345678")
+    assert !task_id_valid("t123456")
+    assert !task_id_valid("a123456789012345678901234567890123456789012345678901234567890123456789012345678901")
+    assert !task_id_valid("t1234567\n")
+}
+
+test "tasks private file, state redaction and poll report" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            let dir: str = "/tmp/blood-drive-tasks-test-${std.sys.Clock.now()}"
+            let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Fs.create_dir_mode(dir.clone(), 0o700u32)?
+            defer { let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { std.sys.IoError { .. } => false } }
+            std.sys.Env.Test.set("BLOOD_DRIVE_TASK_DIR", dir.clone())
+            let path: str = "${dir}/private.txt"
+            assert task_write_private(path.clone(), "secret sk-1234567890abcdef")
+            let st: std.sys.Stat = std.sys.Fs.lstat(path.clone())?
+            assert st.kind == .File
+            if !std.os.windows() { assert (st.mode & 0o077u16) == 0u16 }
+            let read_opt: Option<str> = task_read_text_bounded(path.clone(), 4096u64)
+            assert read_opt is .Some
+            // Symlink targets are refused for private files and state reads.
+            let link: str = "${dir}/link.txt"
+            let made: bool = try { std.sys.Fs.symlink(path.clone(), link.clone())?; true } catch { std.sys.IoError { .. } => false }
+            if made {
+                assert !task_write_private(link.clone(), "overwrite")
+                assert task_read_text_bounded(link.clone(), 4096u64) is .None
+            }
+            // State round-trip redacts goal/error and returns queued.
+            let id: str = "t-test-state-0001".clone()
+            let state_path: str = "${dir}/${id}.json"
+            let ctx: AgentTaskCtx = AgentTaskCtx {
+                enabled: true,
+                id: id.clone(),
+                state_path: state_path.clone(),
+                pid: 0u64,
+                created_ns: wall_ns_u64(),
+                started_ns: 0u64,
+                finished_ns: 0u64,
+                goal: "open sk-1234567890abcdef".clone(),
+                dry_run: true,
+                guide_only: false,
+                approval: "smart".clone(),
+                max_steps: 12u64,
+                provider: "custom:mock @ http://127.0.0.1:1/v1 [chat] key=set (8 chars)".clone(),
+                step: 1u64,
+                actions: ["click(500,500 left)".clone()],
+                usage_in: 12u64,
+                usage_out: 34u64,
+                summary: "dry-run complete".clone(),
+                error: "password=hunter2".clone(),
+                status: "queued".clone(),
+                exit_code: 0u64,
+            }
+            assert task_write_state(ctx)
+            let st2: std.sys.Stat = std.sys.Fs.lstat(state_path.clone())?
+            assert st2.kind == .File
+            if !std.os.windows() { assert (st2.mode & 0o077u16) == 0u16 }
+            let res: TaskPollResult = task_poll_json(id.clone())
+            assert res.found
+            assert !res.json.contains("sk-1234567890abcdef")
+            assert !res.json.contains("hunter2")
+            assert res.json.contains("\"status\":\"queued\"")
+            assert res.json.contains("\"dry_run\":true")
+            assert res.json.contains("\"step\":1")
+            assert res.json.contains("\"input_tokens\":12")
+            assert res.json.contains("\"output_tokens\":34")
+            assert res.json.contains("click(500,500 left)")
+            // Invalid/traversal ids never read files.
+            let bad: TaskPollResult = task_poll_json("../${id}".clone())
+            assert !bad.found
+            let unknown: TaskPollResult = task_poll_json("t-unknown-9999".clone())
+            assert !unknown.found
+            assert unknown.error.contains("unknown")
+            // Symlinked state files are refused.
+            let real_id: str = "t-task-state-0002".clone()
+            let real_path: str = "${dir}/${real_id}.json"
+            assert task_write_private(real_path.clone(), "{}")
+            let link_state: str = "${dir}/t-task-state-0003.json"
+            let made2: bool = try { std.sys.Fs.symlink(real_path.clone(), link_state.clone())?; true } catch { std.sys.IoError { .. } => false }
+            if made2 {
+                let linked: TaskPollResult = task_poll_json("t-task-state-0003".clone())
+                assert !linked.found
+            }
+        }
+    }
+}
+
+test "tasks task record helpers cap actions" {
+    let ctx: AgentTaskCtx = AgentTaskCtx {
+        enabled: true,
+        id: "t-cap-00000001".clone(),
+        state_path: "/tmp/unused".clone(),
+        pid: 0u64,
+        created_ns: 0u64,
+        started_ns: 0u64,
+        finished_ns: 0u64,
+        goal: "".clone(),
+        dry_run: true,
+        guide_only: false,
+        approval: "".clone(),
+        max_steps: 1u64,
+        provider: "".clone(),
+        step: 0u64,
+        actions: [],
+        usage_in: 0u64,
+        usage_out: 0u64,
+        summary: "".clone(),
+        error: "".clone(),
+        status: "running".clone(),
+        exit_code: 0u64,
+    }
+    for i in 0..40u64 {
+        task_record_action(mut ctx, "step-${i} sk-1234567890abcdef")
+    }
+    assert ctx.actions.len() == 32u64
+    let first: str = ctx.actions.get_cloned(0) ?? ""
+    assert first.contains("step-8")
+    assert !first.contains("sk-1234567890abcdef")
+    let last: str = ctx.actions.get_cloned(31) ?? ""
+    assert last.contains("step-39")
+    task_record_usage(mut ctx, 5u64, 7u64)
+    assert ctx.usage_in == 5u64
+    assert ctx.usage_out == 7u64
+    let summary: str = task_redact_clip("done with sk-1234567890abcdef", 500u64)
+    assert !summary.contains("sk-1234567890abcdef")
+}

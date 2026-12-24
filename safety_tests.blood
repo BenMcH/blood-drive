@@ -12,7 +12,7 @@ fn st_idx(v: std.json.Value, i: u64) -> std.json.Value {
     if v.at_view(i) is .Some(x) { x.to_owned() } else { .Null }
 }
 
-fn st_call(line: str, mut d: Driver) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput, http.Client } {
+fn st_call(line: str, mut d: Driver) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput, http.Client, std.sys.Random } {
     let response: str = handle_mcp_line(line, mut d)
     std.json.Value.parse(response) ?? .Null
 }

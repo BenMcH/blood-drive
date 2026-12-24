@@ -306,7 +306,7 @@ fn cmd_ax(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std
     0
 }
 
-fn cmd_mcp(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput, http.Client } {
+fn cmd_mcp(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput, http.Client, std.sys.Random } {
     let allow_live: bool = env_flag("BLOOD_DRIVE_MCP_ALLOW_LIVE")
     let regions: Vec<Region> = []
     let mode_opt: Option<RedactMode> = .None

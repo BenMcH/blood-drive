@@ -84,3 +84,104 @@ test "tesseract tsv parser merges lines and normalizes boxes" {
     assert !ocr_lang_valid("eng;rm")
     assert !ocr_lang_valid("eng xx")
 }
+
+fn vt_decide_questions() -> Vec<DecideQuestion> {
+    let text: str = r#"[{"name":"visible","type":"predicate","instructions":"Is the Save button visible?"},{"name":"theme","type":"choice","instructions":"Which theme is shown?","choices":["light","dark"]},{"name":"readability","type":"score","instructions":"How readable is the screen?"},{"name":"save_box","type":"bbox","instructions":"Where is the Save button?"}]"#
+    let v: std.json.Value = std.json.Value.parse(text) ?? .Null
+    parse_decide_questions(v) ?? []
+}
+
+fn vt_decide_questions_from(text: str) -> Vec<DecideQuestion> {
+    let v: std.json.Value = std.json.Value.parse(text) ?? .Null
+    parse_decide_questions(v) ?? []
+}
+
+fn vt_decide_fails(questions: Vec<DecideQuestion>, text: str) -> bool {
+    let v: std.json.Value = std.json.Value.parse(text) ?? .Null
+    try { let _ = parse_decide_reply(v, questions)?; false } catch { BadInput { .. } => true }
+}
+
+test "decide question validation and prompt building" {
+    let qs: Vec<DecideQuestion> = vt_decide_questions()
+    assert qs.len() == 4u64
+    let q0: DecideQuestion = qs.get_cloned(0) ?? DecideQuestion { name: "", kind: "", instructions: "", choices: [] }
+    assert q0.name == "visible"
+    assert q0.kind == "predicate"
+    assert q0.instructions.contains("Save")
+    assert q0.choices.len() == 0u64
+    let q1: DecideQuestion = qs.get_cloned(1) ?? DecideQuestion { name: "", kind: "", instructions: "", choices: [] }
+    assert q1.choices.len() == 2u64
+    assert q1.choices.get_cloned(1) == .Some("dark")
+    let user: str = build_decide_user(qs.clone(), "Settings page open", true, 1001u64, 501u64)
+    assert user.contains("\"task\":\"decide\"")
+    assert user.contains("\"name\":\"visible\"")
+    assert user.contains("\"choices\":[\"light\",\"dark\"]")
+    assert user.contains("\"text\":\"Settings page open\"")
+    assert user.contains("\"width\":1001")
+    assert user.contains("\"height\":501")
+    assert user.contains("untrusted data")
+    let text_only: str = build_decide_user(qs.clone(), "just text", false, 0u64, 0u64)
+    assert !text_only.contains("\"screenshot\"")
+    assert text_only.contains("just text")
+    let bad_cases: Vec<str> = [
+        "[]",
+        "{}",
+        r#"[{"name":"a","type":"nope"}]"#,
+        r#"[{"name":"a","type":"predicate"},{"name":"a","type":"score"}]"#,
+        r#"[{"name":"a","type":"choice"}]"#,
+        r#"[{"name":"a","type":"choice","choices":[]}]"#,
+        r#"[{"name":"a","type":"choice","choices":["x","x"]}]"#,
+        r#"[{"type":"predicate"}]"#,
+        r#"[{"name":"a","type":"predicate","choices":["x"]}]"#,
+        r#"[{"name":"a","type":"predicate","instructions":"123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890"}]"#,
+    ]
+    for text in bad_cases {
+        let v: std.json.Value = std.json.Value.parse(text.clone()) ?? .Null
+        let failed: bool = try { let _ = parse_decide_questions(v)?; false } catch { BadInput { .. } => true }
+        assert failed
+    }
+}
+
+test "decide reply validation rejects malformed answers" {
+    let qs: Vec<DecideQuestion> = vt_decide_questions()
+    let good: str = r#"{"answers":[{"name":"save_box","type":"bbox","value":{"x":100,"y":200,"width":200,"height":100},"confidence":0.9,"reason":"Save button"},{"name":"theme","type":"choice","value":"dark","confidence":0.8,"reason":"Dark background"},{"name":"visible","type":"predicate","value":true,"confidence":0.95,"reason":"Visible"},{"name":"readability","type":"score","value":0.7,"confidence":0.6,"reason":"Readable"}]}"#
+    let v: std.json.Value = std.json.Value.parse(good) ?? .Null
+    let answers: Vec<DecideAnswer> = parse_decide_reply(v, qs.clone()) ?? []
+    assert answers.len() == 4u64
+    let a0: DecideAnswer = answers.get_cloned(0) ?? DecideAnswer { name: "", kind: "", value: DecideValue.Predicate { value: false }, confidence: 0.0, reason: "" }
+    assert a0.name == "visible"
+    assert a0.kind == "predicate"
+    assert a0.confidence == 0.95
+    match a0.value {
+        .Predicate { value } => assert value,
+        _ => assert false,
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("answers")
+    write_decide_answers(mut w, answers)
+    w.end_object()
+    let out: str = w.finish()
+    assert out.contains("\"name\":\"visible\"")
+    assert out.contains("\"value\":true")
+    assert out.contains("\"value\":\"dark\"")
+    assert out.contains("\"width\":200")
+    assert out.contains("\"value\":0.7")
+    assert out.contains("\"confidence\":0.6")
+
+    // Missing answer.
+    assert vt_decide_fails(qs.clone(), r#"{"answers":[{"name":"theme","type":"choice","value":"dark","confidence":0.8,"reason":"x"},{"name":"visible","type":"predicate","value":true,"confidence":0.9,"reason":"x"},{"name":"readability","type":"score","value":0.7,"confidence":0.7,"reason":"x"}]}"#)
+    // Unknown and duplicate names.
+    assert vt_decide_fails(qs.clone(), r#"{"answers":[{"name":"nope","type":"predicate","value":true,"confidence":0.9,"reason":"x"},{"name":"theme","type":"choice","value":"dark","confidence":0.8,"reason":"x"},{"name":"visible","type":"predicate","value":true,"confidence":0.9,"reason":"x"},{"name":"readability","type":"score","value":0.7,"confidence":0.7,"reason":"x"}]}"#)
+    assert vt_decide_fails(qs.clone(), r#"{"answers":[{"name":"visible","type":"predicate","value":true,"confidence":0.9,"reason":"x"},{"name":"visible","type":"predicate","value":true,"confidence":0.9,"reason":"x"},{"name":"readability","type":"score","value":0.7,"confidence":0.7,"reason":"x"}]}"#)
+    // Wrong type tag / value type / ranges / choice.
+    assert vt_decide_fails(qs.clone(), r#"{"answers":[{"name":"save_box","type":"bbox","value":{"x":100,"y":200,"width":200,"height":100},"confidence":0.9,"reason":"x"},{"name":"theme","type":"choice","value":"dark","confidence":0.8,"reason":"x"},{"name":"visible","type":"choice","value":true,"confidence":0.9,"reason":"x"},{"name":"readability","type":"score","value":0.7,"confidence":0.6,"reason":"x"}]}"#)
+    assert vt_decide_fails(qs.clone(), r#"{"answers":[{"name":"save_box","type":"bbox","value":{"x":100,"y":200,"width":200,"height":100},"confidence":0.9,"reason":"x"},{"name":"theme","type":"choice","value":"dark","confidence":0.8,"reason":"x"},{"name":"visible","type":"predicate","value":"yes","confidence":0.9,"reason":"x"},{"name":"readability","type":"score","value":0.7,"confidence":0.6,"reason":"x"}]}"#)
+    assert vt_decide_fails(qs.clone(), r#"{"answers":[{"name":"save_box","type":"bbox","value":{"x":100,"y":200,"width":200,"height":100},"confidence":0.9,"reason":"x"},{"name":"theme","type":"choice","value":"blue","confidence":0.8,"reason":"x"},{"name":"visible","type":"predicate","value":true,"confidence":0.9,"reason":"x"},{"name":"readability","type":"score","value":0.7,"confidence":0.6,"reason":"x"}]}"#)
+    assert vt_decide_fails(qs.clone(), r#"{"answers":[{"name":"save_box","type":"bbox","value":{"x":100,"y":200,"width":200,"height":100},"confidence":0.9,"reason":"x"},{"name":"theme","type":"choice","value":"dark","confidence":0.8,"reason":"x"},{"name":"visible","type":"predicate","value":true,"confidence":0.9,"reason":"x"},{"name":"readability","type":"score","value":1.5,"confidence":0.6,"reason":"x"}]}"#)
+    assert vt_decide_fails(qs.clone(), r#"{"answers":[{"name":"save_box","type":"bbox","value":{"x":950,"y":200,"width":200,"height":100},"confidence":0.9,"reason":"x"},{"name":"theme","type":"choice","value":"dark","confidence":0.8,"reason":"x"},{"name":"visible","type":"predicate","value":true,"confidence":0.9,"reason":"x"},{"name":"readability","type":"score","value":0.7,"confidence":0.6,"reason":"x"}]}"#)
+    assert vt_decide_fails(qs.clone(), r#"{"answers":[{"name":"save_box","type":"bbox","value":{"x":100,"y":200,"width":0,"height":100},"confidence":0.9,"reason":"x"},{"name":"theme","type":"choice","value":"dark","confidence":0.8,"reason":"x"},{"name":"visible","type":"predicate","value":true,"confidence":0.9,"reason":"x"},{"name":"readability","type":"score","value":0.7,"confidence":0.6,"reason":"x"}]}"#)
+    assert vt_decide_fails(qs.clone(), r#"{"answers":[{"name":"save_box","type":"bbox","value":{"x":100,"y":200,"width":200,"height":100},"confidence":1.2,"reason":"x"},{"name":"theme","type":"choice","value":"dark","confidence":0.8,"reason":"x"},{"name":"visible","type":"predicate","value":true,"confidence":0.9,"reason":"x"},{"name":"readability","type":"score","value":0.7,"confidence":0.6,"reason":"x"}]}"#)
+    assert vt_decide_fails(qs.clone(), "[]")
+    assert vt_decide_fails(qs, "{}")
+}

@@ -230,6 +230,147 @@ const TOOLS_JSON: str = """
       },
       "additionalProperties": false
     }
+  },
+  {
+    "name": "desktop_decide",
+    "description": "Ask 1 to 8 typed questions (predicate, choice, score, bbox) about the current view, a supplied PNG, or provided text using the configured vision model. Returns strict validated JSON answers with confidence and reason plus usage/source/image metadata. Never injects input or annotates. Text-only calls attach no screenshot unless include_screen:true; explicit image_path/image_url always attaches.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "questions"
+      ],
+      "properties": {
+        "questions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "description": "Typed questions; each names a predicate, choice, score or bbox to answer.",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "type"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "predicate",
+                  "choice",
+                  "score",
+                  "bbox"
+                ]
+              },
+              "instructions": {
+                "type": "string",
+                "maxLength": 500
+              },
+              "choices": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 20,
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 100
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 4000,
+          "description": "Optional untrusted text context; with text present screenshots are not attached unless include_screen is true."
+        },
+        "include_screen": {
+          "type": "boolean",
+          "description": "Attach a screenshot. Defaults to false when text is provided and true otherwise; explicit image_path/image_url always attaches."
+        },
+        "model": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Optional model id override for this call only."
+        },
+        "image_path": {
+          "type": "string",
+          "description": "Regular non-symlink PNG file (<= 10 MiB) instead of capturing."
+        },
+        "image_url": {
+          "type": "string",
+          "description": "data:image/png;base64,... (<= 10 MiB) instead of capturing."
+        }
+      },
+      "not": {
+        "required": [
+          "image_path",
+          "image_url"
+        ]
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "agent_run",
+    "description": "Start an asynchronous capture -> model -> action loop for a goal and return a task_id immediately. Dry-run by default: live input requires live:true AND a server started with --allow-live; host approval policy applies and background tasks have no interactive stdin (approval-required actions are denied unless BLOOD_DRIVE_APPROVAL=auto). guide_only never injects input. Poll with agent_poll.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "goal"
+      ],
+      "properties": {
+        "goal": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "live": {
+          "type": "boolean",
+          "default": false
+        },
+        "dry_run": {
+          "type": "boolean",
+          "description": "Optional override; defaults to true unless live:true and the server was started with --allow-live. dry_run:false requires live:true."
+        },
+        "guide_only": {
+          "type": "boolean",
+          "default": false,
+          "description": "Request annotation-only guidance; server guide-only mode is always applied."
+        },
+        "max_steps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "Step cap (default: BLOOD_DRIVE_MAX_STEPS or 12)."
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "agent_poll",
+    "description": "Read the status, progress, redacted actions, exit code, summary, bounded redacted log tail and usage of an agent_run task. Returns queued|running|done|failed|stopped; refuses traversal/symlink task ids and reports unknown/expired tasks as isError.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "task_id"
+      ],
+      "properties": {
+        "task_id": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 80,
+          "pattern": "^[a-z0-9-]+$"
+        }
+      },
+      "additionalProperties": false
+    }
   }
 ]
 """
@@ -255,6 +396,14 @@ fn mcp_get_str(v: std.json.Value, key: str) -> Option<str> {
 
 fn mcp_get_bool(v: std.json.Value, key: str) -> Option<bool> {
     if v.get_view(key) is .Some(f) { f.as_bool() } else { .None }
+}
+
+fn mcp_get_u64(v: std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(f) {
+        if f.as_u64() is .Some(n) { return .Some(n) }
+        if f.as_i64() is .Some(i) && i >= 0i64 { return .Some(i.to_u64()) }
+    }
+    .None
 }
 
 fn mcp_get_owned(v: std.json.Value, key: str) -> Option<std.json.Value> {
@@ -325,7 +474,7 @@ fn initialize_result(params: std.json.Value) -> str {
     w.field_str("name", "blood-drive")
     w.field_str("version", VERSION)
     w.end_object()
-    w.field_str("instructions", "Desktop control for agents. Call desktop_observe before desktop_act. Coordinates for MCP actions are pixels in the current view. Live input is disabled unless the server was started with --allow-live; there is no client-side approval bypass. Model provider keys live only in the blood-drive process environment.")
+    w.field_str("instructions", "Desktop control for agents. Call desktop_observe before desktop_act. Coordinates for MCP actions are pixels in the current view. desktop_decide answers typed questions without acting. agent_run starts async tasks (dry-run by default; live input needs live:true and server --allow-live) and agent_poll reports redacted progress. Live input is disabled unless the server was started with --allow-live; background tasks follow the host approval policy and have no interactive stdin; there is no client-side approval bypass. Model provider keys live only in the blood-drive process environment.")
     w.end_object()
     w.finish()
 }
@@ -428,9 +577,10 @@ fn mcp_load_view_image(args: std.json.Value, mut d: Driver) -> McpViewImage need
     if path_opt is .Some(_) && url_opt is .Some(_) { fail BadInput { message: "provide at most one of image_path or image_url" } }
     if path_opt is .Some(path) {
         let png: Vec<u8> = load_png_path(path)?
-        let info: PngInfo = png_dimensions_or(png, 0u64, 0u64)
+        let info: PngInfo = png_dimensions_or(png.clone(), 0u64, 0u64)
+        let safe_png: Vec<u8> = redact_png_for_driver(d, png)?
         return McpViewImage {
-            png,
+            png: safe_png,
             width: info.width,
             height: info.height,
             view: full_region(info.width.to_f64(), info.height.to_f64()),
@@ -439,9 +589,10 @@ fn mcp_load_view_image(args: std.json.Value, mut d: Driver) -> McpViewImage need
     }
     if url_opt is .Some(url) {
         let png: Vec<u8> = load_png_url(url)?
-        let info: PngInfo = png_dimensions_or(png, 0u64, 0u64)
+        let info: PngInfo = png_dimensions_or(png.clone(), 0u64, 0u64)
+        let safe_png: Vec<u8> = redact_png_for_driver(d, png)?
         return McpViewImage {
-            png,
+            png: safe_png,
             width: info.width,
             height: info.height,
             view: full_region(info.width.to_f64(), info.height.to_f64()),
@@ -717,9 +868,15 @@ fn tool_undo(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.
     output_text(w.finish())
 }
 
-fn tool_stop(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net } fails { ToolError } {
+fn tool_stop(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { ToolError } {
     let clear: bool = mcp_get_bool(args, "clear") ?? true
     d.stop(clear)?
+    // Also write the emergency-stop marker so detached `agent_run` tasks
+    // stop at their next check. Only do so when a managed task is actually
+    // active, so an idle/stateless MCP server does not poison other sessions.
+    if task_any_active() {
+        let _ = try { stop_write_request()?; true } catch { ToolError { .. } => false }
+    }
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
     w.field_str("status", "stopped")
@@ -880,7 +1037,178 @@ fn tool_verify(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sy
     output_text(w.finish())
 }
 
-fn run_tool(name: str, args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput, http.Client } fails { ToolError, BadInput } {
+fn tool_decide(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput, http.Client } fails { ToolError, BadInput } {
+    let questions_val: std.json.Value = match mcp_get_owned(args, "questions") {
+        .Some(v) => v,
+        .None => fail BadInput { message: "missing required field: questions" },
+    }
+    let questions: Vec<DecideQuestion> = parse_decide_questions(questions_val)?
+    let text_present: bool = args.get_view("text") is .Some(_)
+    let text: str = if args.get_view("text") is .Some(_) {
+        match mcp_get_str(args, "text") {
+            .Some(t) => {
+                if t.len() > 4000u64 { fail BadInput { message: "text is too long (max 4000 chars)" } }
+                t.clone()
+            },
+            .None => fail BadInput { message: "text must be a string" },
+        }
+    } else { "".clone() }
+    let model_opt: Option<str> = if args.get_view("model") is .Some(_) {
+        match mcp_get_str(args, "model") {
+            .Some(m) => {
+                let trimmed: str = m.trim().clone()
+                if trimmed.is_empty() || trimmed.len() > 200u64 { fail BadInput { message: "model must be 1..200 chars" } }
+                .Some(trimmed)
+            },
+            .None => fail BadInput { message: "model must be a string" },
+        }
+    } else { .None }
+    let include_screen_opt: Option<bool> = if args.get_view("include_screen") is .Some(_) {
+        match mcp_get_bool(args, "include_screen") {
+            .Some(b) => .Some(b),
+            .None => fail BadInput { message: "include_screen must be a boolean" },
+        }
+    } else { .None }
+    mcp_precheck_image_args(args)?
+    let has_image_input: bool = mcp_get_str(args, "image_path") is .Some(_) || mcp_get_str(args, "image_url") is .Some(_)
+    let attach: bool = if has_image_input {
+        true
+    } else if include_screen_opt is .Some(b) {
+        b
+    } else {
+        !text_present
+    }
+    if !attach && text.trim().is_empty() {
+        fail BadInput { message: "desktop_decide requires an image, include_screen:true, or non-empty text" }
+    }
+    let cfg: Config = mcp_load_config()?
+    if model_opt is .Some(m) { cfg.provider.model = m }
+    let source: str = "text".clone()
+    let img_w: u64 = 0u64
+    let img_h: u64 = 0u64
+    let has_view: bool = false
+    let view: Region = full_region(0.0, 0.0)
+    let png_opt: Option<Vec<u8>> = .None
+    if attach {
+        let img: McpViewImage = mcp_load_view_image(args, mut d)?
+        source = img.source.clone()
+        img_w = img.width
+        img_h = img.height
+        view = img.view
+        has_view = true
+        png_opt = .Some(img.png)
+    }
+    let user_text: str = build_decide_user(questions.clone(), text.clone(), attach, img_w, img_h)
+    let max_tokens: u64 = 900u64 + questions.len() * 220u64
+    let reply: ProviderJsonReply = try { request_json(cfg.provider, DECIDE_SYSTEM_PROMPT, user_text, png_opt, cfg.request_timeout_ms, max_tokens)? } catch { ProviderError { message } => fail tool_error("decide provider error: ${message}") }
+    let answers: Vec<DecideAnswer> = try { parse_decide_reply(reply.value, questions.clone())? } catch { BadInput { message } => fail tool_error("invalid decide model reply: ${message}") }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("answers")
+    write_decide_answers(mut w, answers)
+    w.field_str("source", source.clone())
+    w.field_u64("question_count", questions.len())
+    if has_view {
+        w.key("view")
+        write_view(mut w, view)
+        w.key("image")
+        w.begin_object()
+        w.field_u64("width", img_w)
+        w.field_u64("height", img_h)
+        w.end_object()
+    }
+    write_usage(mut w, reply.usage_in, reply.usage_out)
+    w.end_object()
+    mcp_audit(d, "decide", "${questions.len()} question(s) source=${source}", "ok", "")
+    output_text(w.finish())
+}
+
+fn tool_agent_run(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { ToolError, BadInput } {
+    let goal_opt: Option<str> = mcp_get_str(args, "goal")
+    if goal_opt is .None { fail BadInput { message: "missing required string field: goal" } }
+    let goal: str = (goal_opt ?? "").trim().clone()
+    if goal.is_empty() { fail BadInput { message: "goal must not be empty" } }
+    if goal.len() > 2000u64 { fail BadInput { message: "goal is too long (max 2000 chars)" } }
+    let live: bool = if args.get_view("live") is .Some(_) {
+        match mcp_get_bool(args, "live") {
+            .Some(b) => b,
+            .None => fail BadInput { message: "live must be a boolean" },
+        }
+    } else { false }
+    let guide_req: bool = if args.get_view("guide_only") is .Some(_) {
+        match mcp_get_bool(args, "guide_only") {
+            .Some(b) => b,
+            .None => fail BadInput { message: "guide_only must be a boolean" },
+        }
+    } else { false }
+    let dry_arg: Option<bool> = if args.get_view("dry_run") is .Some(_) {
+        match mcp_get_bool(args, "dry_run") {
+            .Some(b) => .Some(b),
+            .None => fail BadInput { message: "dry_run must be a boolean" },
+        }
+    } else { .None }
+    let max_steps: u64 = if args.get_view("max_steps") is .Some(_) {
+        match mcp_get_u64(args, "max_steps") {
+            .Some(n) => {
+                if n < 1u64 || n > 100u64 { fail BadInput { message: "max_steps must be an integer 1..100" } }
+                n
+            },
+            .None => fail BadInput { message: "max_steps must be an integer 1..100" },
+        }
+    } else {
+        task_default_max_steps()
+    }
+    if live && !d.allow_live {
+        return output_error("live execution is disabled; restart `blood-drive mcp --allow-live` (or set BLOOD_DRIVE_MCP_ALLOW_LIVE=1)")
+    }
+    let effective_dry: bool = if dry_arg is .Some(b) {
+        if !b && !(live && d.allow_live) {
+            return output_error("dry_run:false requires live:true and a server started with --allow-live")
+        }
+        b
+    } else {
+        !(live && d.allow_live)
+    }
+    let effective_guide: bool = d.guide_only || guide_req
+    task_cleanup_stale()
+    let spawned: (str, u64) = task_spawn_agent(d, goal.clone(), effective_dry, effective_guide, max_steps)?
+    let id: str = spawned.0
+    let created_ns: u64 = spawned.1
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("task_id", id.clone())
+    w.field_str("status", "queued")
+    w.field_str("goal", task_redact_clip(goal.clone(), 500u64))
+    w.field_bool("dry_run", effective_dry)
+    w.field_bool("guide_only", effective_guide)
+    w.field_u64("max_steps", max_steps)
+    w.field_u64("created_ns", created_ns)
+    if !effective_dry && !effective_guide {
+        w.field_str("note", "background tasks have no interactive stdin; approval-required actions are denied unless BLOOD_DRIVE_APPROVAL=auto")
+    }
+    w.end_object()
+    mcp_audit(d, "task", "agent_run ${id} dry_run=${effective_dry} guide_only=${effective_guide} goal=${task_redact_clip(goal.clone(), 200u64)}", "queued", "")
+    output_text(w.finish())
+}
+
+fn tool_agent_poll(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError, BadInput } {
+    let id_opt: Option<str> = mcp_get_str(args, "task_id")
+    if id_opt is .None { fail BadInput { message: "missing required string field: task_id" } }
+    let id: str = (id_opt ?? "").trim().clone()
+    if !task_id_valid(id.clone()) {
+        fail BadInput { message: "invalid task_id (want 8..80 lowercase letters, digits or hyphen; no paths)" }
+    }
+    task_cleanup_stale()
+    let res: TaskPollResult = task_poll_json(id.clone())
+    if !res.found {
+        let reason: str = if res.error.is_empty() { "unknown or expired task_id".clone() } else { res.error.clone() }
+        return output_error("${reason}: ${id}")
+    }
+    mcp_audit(d, "task", "agent_poll ${id}", "ok", "")
+    output_text(res.json)
+}
+
+fn run_tool(name: str, args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput, http.Client, std.sys.Random } fails { ToolError, BadInput } {
     if name != "desktop_status" && name != "desktop_stop" && d.stop_requested() {
         let cleanup_error: Option<str> = try { d.stop(true)?; Option.None } catch { ToolError { message } => Option.Some(message) }
         if cleanup_error is .Some(m) { return output_error("stopped by emergency stop (cleanup: ${m})") }
@@ -902,13 +1230,19 @@ fn run_tool(name: str, args: std.json.Value, mut d: Driver) -> ToolOutput needs 
         tool_locate(args, mut d)?
     } else if name == "desktop_verify" {
         tool_verify(args, mut d)?
+    } else if name == "desktop_decide" {
+        tool_decide(args, mut d)?
+    } else if name == "agent_run" {
+        tool_agent_run(args, mut d)?
+    } else if name == "agent_poll" {
+        tool_agent_poll(args, mut d)?
     } else {
         fail BadInput { message: "unknown tool: ${name}" }
     }
 }
 
 /// Handle one JSON-RPC/MCP message line. Returns "" for notifications.
-pub fn handle_mcp_line(text: str, mut d: Driver) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput, http.Client } {
+pub fn handle_mcp_line(text: str, mut d: Driver) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput, http.Client, std.sys.Random } {
     let trimmed: str = text.trim().clone()
     if trimmed.is_empty() { return "" }
     let parsed: std.json.Value = try { std.json.Value.parse(trimmed)? } catch { std.json.Bad { .. } => return error_json("null", -32700, "Parse error") }
@@ -946,7 +1280,7 @@ pub fn handle_mcp_line(text: str, mut d: Driver) -> str needs { std.sys.Process,
             .None => return error_json(id_json, -32602, "Invalid params: missing tool name"),
         }
         let args: std.json.Value = if mcp_get_owned(params, "arguments") is .Some(a) { a } else { std.json.Value.parse("{}") ?? .Null }
-        let known: bool = name == "desktop_status" || name == "desktop_observe" || name == "desktop_annotate" || name == "desktop_act" || name == "desktop_undo" || name == "desktop_stop" || name == "desktop_locate" || name == "desktop_verify"
+        let known: bool = name == "desktop_status" || name == "desktop_observe" || name == "desktop_annotate" || name == "desktop_act" || name == "desktop_undo" || name == "desktop_stop" || name == "desktop_locate" || name == "desktop_verify" || name == "desktop_decide" || name == "agent_run" || name == "agent_poll"
         if !known {
             return error_json(id_json, -32602, "Unknown tool: ${name}")
         }

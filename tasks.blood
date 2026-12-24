@@ -1,0 +1,671 @@
+namespace blood_drive
+
+// Managed background agent tasks for MCP `agent_run`/`agent_poll`.
+// Task state lives in a private 0700 directory; state and log files are
+// regular non-symlink files written with 0600 permissions. Goals, actions,
+// errors and summaries are redacted before they are stored or returned, and
+// provider keys/images are never written to task state or logs.
+
+pub struct AgentTaskCtx {
+    pub enabled: bool,
+    pub id: str,
+    pub state_path: str,
+    pub pid: u64,
+    pub created_ns: u64,
+    pub started_ns: u64,
+    pub finished_ns: u64,
+    pub goal: str,
+    pub dry_run: bool,
+    pub guide_only: bool,
+    pub approval: str,
+    pub max_steps: u64,
+    pub provider: str,
+    pub step: u64,
+    pub actions: Vec<str>,
+    pub usage_in: u64,
+    pub usage_out: u64,
+    pub summary: str,
+    pub error: str,
+    pub status: str,
+    pub exit_code: u64,
+}
+
+pub struct TaskPollResult {
+    pub found: bool,
+    pub json: str,
+    pub error: str,
+}
+
+fn task_join(dir: str, leaf: str) -> str {
+    if dir.ends_with("/") { "${dir}${leaf}".clone() } else { "${dir}/${leaf}".clone() }
+}
+
+fn task_parent(path: str) -> str {
+    let last: u64 = 0u64
+    let found: bool = false
+    for i in 0..path.len() {
+        let b: u8 = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last = i
+            found = true
+        }
+    }
+    if !found { return "".clone() }
+    if last == 0u64 { return "/".clone() }
+    path[0..last].clone()
+}
+
+fn task_remove_best_effort(path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return () }
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path.clone())?) } catch { std.sys.IoError { .. } => .None }
+    if st_opt is .None { return () }
+    let st: std.sys.Stat = st_opt ?? std.sys.Stat { kind: .Other, len: 0u64, modified: std.time.Timestamp { ns: 0 }, inode: 0u64 }
+    if st.kind == .File || st.kind == .Symlink {
+        let _ = try { std.sys.Fs.remove(path.clone())?; true } catch { std.sys.IoError { .. } => false }
+    }
+    ()
+}
+
+pub fn task_id_valid(id: str) -> bool {
+    let t: str = id.clone()
+    if t.len() < 8u64 || t.len() > 80u64 { return false }
+    for i in 0..t.len() {
+        let b: u8 = t.byte(i)
+        let lower: bool = b >= 97u8 && b <= 122u8
+        let digit: bool = b >= 48u8 && b <= 57u8
+        let dash: bool = b == 45u8
+        if !(lower || digit || dash) { return false }
+    }
+    true
+}
+
+pub fn task_root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_DRIVE_TASK_DIR") is .Some(v) && !v.trim().is_empty() {
+        return v.trim().clone()
+    }
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(v) && !v.trim().is_empty() {
+        return "${v.trim()}/blood-drive/tasks"
+    }
+    if std.sys.Env.var("HOME") is .Some(v) && !v.trim().is_empty() {
+        return "${v.trim()}/.local/state/blood-drive/tasks"
+    }
+    "${std.sys.temp_dir()}/blood-drive-tasks".clone()
+}
+
+pub fn task_paths(id: str) -> (str, str) needs { std.sys.Env } {
+    let root: str = task_root()
+    (task_join(root.clone(), "${id}.json"), task_join(root, "${id}.log"))
+}
+
+fn task_ensure_dir(path: str) needs { std.sys.Fs } fails { ToolError } {
+    let p: str = path.trim().clone()
+    if p.is_empty() { fail tool_error("task state directory path is empty") }
+    let exists: bool = try { std.sys.Fs.exists(p.clone())? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        let st: std.sys.Stat = try { std.sys.Fs.lstat(p.clone())? } catch { std.sys.IoError { .. } => fail tool_error("could not inspect task state directory: ${p}") }
+        if st.kind != .Dir { fail tool_error("task state path is not a directory: ${p}") }
+        return ()
+    }
+    let parent: str = task_parent(p.clone())
+    if !parent.is_empty() && parent != "/" && parent != p {
+        task_ensure_dir(parent)?
+    }
+    let created: bool = try { std.sys.Fs.create_dir_mode(p.clone(), 0o700u32)?; true } catch { std.sys.IoError { .. } => false }
+    if !created {
+        let now_exists: bool = try { std.sys.Fs.exists(p.clone())? } catch { std.sys.IoError { .. } => false }
+        if now_exists {
+            let st: std.sys.Stat = try { std.sys.Fs.lstat(p.clone())? } catch { std.sys.IoError { .. } => fail tool_error("could not inspect task state directory: ${p}") }
+            if st.kind == .Dir { return () }
+        }
+        fail tool_error("could not create private task state directory: ${p}")
+    }
+    let st2: std.sys.Stat = try { std.sys.Fs.lstat(p.clone())? } catch { std.sys.IoError { .. } => fail tool_error("could not inspect task state directory: ${p}") }
+    if st2.kind != .Dir { fail tool_error("task state path is not a directory: ${p}") }
+    ()
+}
+
+pub fn task_ensure_root() -> str needs { std.sys.Fs, std.sys.Env } fails { ToolError } {
+    let root: str = task_root()
+    task_ensure_dir(root.clone())?
+    root
+}
+
+/// Atomically write a private regular file (mode 0600, symlinks refused).
+pub fn task_write_private(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path.clone())?) } catch { std.sys.IoError { .. } => .None }
+    if st_opt is .Some(st) {
+        if st.kind != .File { return false }
+    }
+    let tmp: str = "${path}.tmp"
+    let tmp_st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(tmp.clone())?) } catch { std.sys.IoError { .. } => .None }
+    if tmp_st is .Some(st) {
+        if st.kind != .File {
+            return false
+        }
+    }
+    let op: std.path.OsPath = std.path.OsPath.from_str(tmp.clone())
+    let fd: std.os.Fd = match (try std.sys.Fs.open_mode_os(op, .Truncate, 0o600u32)) {
+        .Ok(f) => move f,
+        .Err(_) => return false,
+    }
+    let bytes: Vec<u8> = []
+    for i in 0..text.len() { bytes.push(text.byte(i)) }
+    let wrote: bool = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        std.sys.set_file_mode(fd, 0o600u32)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    std.sys.close_quiet(move fd)
+    if !wrote {
+        task_remove_best_effort(tmp)
+        return false
+    }
+    let renamed: bool = try { std.sys.Fs.rename(tmp.clone(), path.clone())?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !renamed {
+        task_remove_best_effort(tmp)
+        return false
+    }
+    true
+}
+
+pub fn task_read_text_bounded(path: str, limit: u64) -> Option<str> needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path.clone())?) } catch { std.sys.IoError { .. } => .None }
+    if st_opt is .None { return .None }
+    let st: std.sys.Stat = st_opt ?? std.sys.Stat { kind: .Other, len: 0u64, modified: std.time.Timestamp { ns: 0 }, inode: 0u64 }
+    if st.kind != .File { return .None }
+    let raw_opt: Option<std.bytes.Bytes> = try { .Some(std.sys.Fs.read_regular_bounded_nofollow(path.clone(), limit)?) } catch { std.sys.IoError { .. } => .None }
+    if raw_opt is .None { return .None }
+    let raw: std.bytes.Bytes = raw_opt ?? std.bytes.Bytes.new()
+    try { .Some(std.text.from_utf8(raw.into_vec())?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn task_redact_clip(text: str, limit: u64) -> str {
+    let safe: str = redact_text(text.clone())
+    let trimmed: str = safe.trim().clone()
+    if trimmed.len() <= limit { trimmed } else { trimmed[0..trimmed.floor_char_boundary(limit)].clone() }
+}
+
+pub fn task_default_max_steps() -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let raw_opt: Option<str> = config_setting("BLOOD_DRIVE_MAX_STEPS")
+    if raw_opt is .Some(raw) {
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(raw.trim())?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        if parsed is .Some(n) && n >= 1u64 && n <= 100u64 { return n }
+    }
+    12u64
+}
+
+fn task_ttl_ns() -> u64 needs { std.sys.Env } {
+    let default_s: u64 = 604_800u64
+    let secs: u64 = if std.sys.Env.var("BLOOD_DRIVE_TASK_TTL_SECONDS") is .Some(v) && !v.trim().is_empty() {
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(v.trim())?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        if parsed is .Some(n) && n >= 1u64 { n } else { default_s }
+    } else { default_s }
+    secs.saturating_mul(1_000_000_000u64)
+}
+
+/// Remove old terminal/abandoned task files. Active tasks update their state
+/// frequently; files untouched for the configured TTL are removed.
+pub fn task_cleanup_stale() needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let root: str = task_root()
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(root.clone())? } catch { std.sys.IoError { .. } => return () }
+    let ttl_ns: u64 = task_ttl_ns()
+    let now: u64 = wall_ns_u64()
+    for i in 0..entries.len() {
+        if entries.get_cloned(i) is .Some(e) {
+            if e.kind != .File || e.hidden { continue }
+            let name: str = e.name.clone()
+            let is_json: bool = name.ends_with(".json")
+            let is_log: bool = name.ends_with(".log")
+            if !is_json && !is_log { continue }
+            let cut: u64 = if is_json { name.len() - 5u64 } else { name.len() - 4u64 }
+            let id: str = name[0..cut].clone()
+            if !task_id_valid(id) { continue }
+            let path: str = task_join(root, name)
+            let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path.clone())?) } catch { std.sys.IoError { .. } => .None }
+            if st_opt is .None { continue }
+            let st: std.sys.Stat = st_opt ?? std.sys.Stat { kind: .Other, len: 0u64, modified: std.time.Timestamp { ns: 0 }, inode: 0u64 }
+            if st.kind != .File { continue }
+            if st.modified.ns <= 0 { continue }
+            let modified: u64 = st.modified.ns.to_u64()
+            if now > modified && now - modified > ttl_ns {
+                task_remove_best_effort(path)
+            }
+        }
+    }
+    ()
+}
+
+fn task_state_json(tc: AgentTaskCtx) -> str needs { std.sys.Clock } {
+    let now: u64 = wall_ns_u64()
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 1u64)
+    w.field_str("task_id", tc.id)
+    w.field_str("status", tc.status)
+    w.field_str("goal", task_redact_clip(tc.goal.clone(), 500u64))
+    w.field_bool("dry_run", tc.dry_run)
+    w.field_bool("guide_only", tc.guide_only)
+    w.field_str("approval", tc.approval)
+    w.field_u64("max_steps", tc.max_steps)
+    w.field_str("provider", task_redact_clip(tc.provider.clone(), 200u64))
+    w.field_u64("pid", tc.pid)
+    w.field_u64("created_ns", tc.created_ns)
+    w.field_u64("started_ns", tc.started_ns)
+    w.field_u64("updated_ns", now)
+    w.field_u64("finished_ns", tc.finished_ns)
+    w.field_u64("step", tc.step)
+    w.field_u64("exit_code", tc.exit_code)
+    w.key("actions")
+    w.begin_array()
+    for i in 0..tc.actions.len() {
+        if tc.actions.get_cloned(i) is .Some(a) {
+            w.str(task_redact_clip(a, 200u64))
+        }
+    }
+    w.end_array()
+    w.key("usage")
+    w.begin_object()
+    w.field_u64("input_tokens", tc.usage_in)
+    w.field_u64("output_tokens", tc.usage_out)
+    w.end_object()
+    w.field_str("summary", task_redact_clip(tc.summary.clone(), 500u64))
+    w.field_str("error", task_redact_clip(tc.error.clone(), 500u64))
+    w.end_object()
+    w.finish()
+}
+
+pub fn task_write_state(tc: AgentTaskCtx) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !tc.enabled { return false }
+    let text: str = task_state_json(tc)
+    task_write_private(tc.state_path.clone(), text)
+}
+
+pub fn task_ctx_disabled() -> AgentTaskCtx {
+    AgentTaskCtx {
+        enabled: false,
+        id: "".clone(),
+        state_path: "".clone(),
+        pid: 0u64,
+        created_ns: 0u64,
+        started_ns: 0u64,
+        finished_ns: 0u64,
+        goal: "".clone(),
+        dry_run: true,
+        guide_only: false,
+        approval: "".clone(),
+        max_steps: 0u64,
+        provider: "".clone(),
+        step: 0u64,
+        actions: [],
+        usage_in: 0u64,
+        usage_out: 0u64,
+        summary: "".clone(),
+        error: "".clone(),
+        status: "running".clone(),
+        exit_code: 0u64,
+    }
+}
+
+fn task_read_u64(v: std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(x) {
+        if x.as_u64() is .Some(n) { return .Some(n) }
+        if x.as_i64() is .Some(n) && n >= 0 { return .Some(n.to_u64()) }
+    }
+    .None
+}
+
+fn task_read_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "".clone() }
+}
+
+fn task_read_bool(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false }
+}
+
+fn task_read_created_ns(path: str) -> u64 needs { std.sys.Fs } {
+    let text_opt: Option<str> = task_read_text_bounded(path, 65536u64)
+    if text_opt is .None { return 0u64 }
+    let text: str = text_opt ?? ""
+    let v: std.json.Value = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return 0u64 }
+    task_read_u64(v, "created_ns") ?? 0u64
+}
+
+pub fn task_ctx_start(id: str, state_path: str) -> AgentTaskCtx needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let now: u64 = wall_ns_u64()
+    let created: u64 = task_read_created_ns(state_path.clone())
+    let created_ns: u64 = if created > 0u64 { created } else { now }
+    let pid: u64 = std.sys.Process.pid().to_u64()
+    AgentTaskCtx {
+        enabled: true,
+        id: id.clone(),
+        state_path: state_path.clone(),
+        pid,
+        created_ns,
+        started_ns: now,
+        finished_ns: 0u64,
+        goal: "".clone(),
+        dry_run: true,
+        guide_only: false,
+        approval: "".clone(),
+        max_steps: 0u64,
+        provider: "".clone(),
+        step: 0u64,
+        actions: [],
+        usage_in: 0u64,
+        usage_out: 0u64,
+        summary: "".clone(),
+        error: "".clone(),
+        status: "running".clone(),
+        exit_code: 0u64,
+    }
+}
+
+pub fn task_ctx_finalize(mut tc: AgentTaskCtx, code: u8) needs { std.sys.Fs, std.sys.Clock } {
+    if !tc.enabled { return () }
+    if code == 130u8 {
+        tc.status = "stopped".clone()
+        if tc.error.is_empty() { tc.error = "emergency stop requested".clone() }
+    } else if code == 0u8 {
+        tc.status = "done".clone()
+    } else {
+        tc.status = "failed".clone()
+        if tc.error.is_empty() { tc.error = "agent failed (exit code ${code})".clone() }
+    }
+    tc.exit_code = code.to_u64()
+    tc.finished_ns = wall_ns_u64()
+    let _ = task_write_state(tc)
+}
+
+pub fn task_record_action(mut tc: AgentTaskCtx, desc: str) {
+    if !tc.enabled { return () }
+    let safe: str = task_redact_clip(desc, 200u64)
+    let next: Vec<str> = []
+    let start: u64 = if tc.actions.len() >= 32u64 { tc.actions.len() - 31u64 } else { 0u64 }
+    for i in start..tc.actions.len() {
+        if tc.actions.get_cloned(i) is .Some(old) { next.push(old) }
+    }
+    next.push(safe)
+    tc.actions = next
+}
+
+pub fn task_record_usage(mut tc: AgentTaskCtx, usage_in: u64, usage_out: u64) {
+    if !tc.enabled { return () }
+    tc.usage_in = tc.usage_in.saturating_add(usage_in)
+    tc.usage_out = tc.usage_out.saturating_add(usage_out)
+}
+
+pub fn task_record_summary(mut tc: AgentTaskCtx, text: str) {
+    if !tc.enabled { return () }
+    let safe: str = task_redact_clip(text, 500u64)
+    if !safe.is_empty() { tc.summary = safe }
+}
+
+pub fn task_record_error(mut tc: AgentTaskCtx, text: str) {
+    if !tc.enabled { return () }
+    let safe: str = task_redact_clip(text, 500u64)
+    if !safe.is_empty() { tc.error = safe }
+}
+
+fn task_region_arg(r: Region) -> str {
+    "${r.x},${r.y},${r.width},${r.height}"
+}
+
+fn task_env_allowed(name: str) -> bool {
+    if name.starts_with("BLOOD_DRIVE_") || name.starts_with("XDG_") || name.starts_with("LC_") { return true }
+    if name.ends_with("_API_KEY") || name.ends_with("_BASE_URL") || name.ends_with("_MODEL") { return true }
+    if name == "PATH" || name == "HOME" || name == "USER" || name == "LOGNAME" { return true }
+    if name == "TMPDIR" || name == "TMP" || name == "TEMP" || name == "TERM" { return true }
+    if name == "LANG" || name == "TZ" || name == "TESSDATA_PREFIX" { return true }
+    if name == "DISPLAY" || name == "WAYLAND_DISPLAY" || name == "WAYLAND_SOCKET" { return true }
+    if name == "SWAYSOCK" || name == "I3SOCK" || name == "HYPRLAND_INSTANCE_SIGNATURE" { return true }
+    if name == "DBUS_SESSION_BUS_ADDRESS" || name == "DESKTOP_SESSION" || name == "GDMSESSION" { return true }
+    if name == "OLLAMA_HOST" || name == "LMSTUDIO_HOST" { return true }
+    if name == "HTTP_PROXY" || name == "HTTPS_PROXY" || name == "NO_PROXY" || name == "ALL_PROXY" { return true }
+    if name == "http_proxy" || name == "https_proxy" || name == "no_proxy" || name == "all_proxy" { return true }
+    if name == "SSL_CERT_FILE" || name == "SSL_CERT_DIR" || name == "SSL_CERT_FILE" { return true }
+    if name == "SystemRoot" || name == "WINDIR" || name == "USERPROFILE" || name == "APPDATA" { return true }
+    if name == "LOCALAPPDATA" || name == "COMSPEC" || name == "PATHEXT" || name == "HOMEDRIVE" || name == "HOMEPATH" { return true }
+    if name == "USERNAME" || name == "ProgramFiles" || name == "ProgramFiles(x86)" || name == "ProgramData" { return true }
+    false
+}
+
+/// Spawn a detached `blood-drive agent` child with explicit argv (never a
+/// shell), a redacted queued state file and a 0600 log file. The child owns
+/// subsequent state updates via BLOOD_DRIVE_TASK_STATE/BLOOD_DRIVE_TASK_ID.
+pub fn task_spawn_agent(d: Driver, goal: str, dry_run: bool, guide_only: bool, max_steps: u64) -> (str, u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { ToolError } {
+    let root: str = task_ensure_root()?
+    let exe: str = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => fail tool_error("could not resolve blood-drive executable path") }
+    let rnd: Vec<u8> = try { std.sys.Random.bytes(8u64)? } catch { std.os.Errno { .. } => fail tool_error("could not generate task id") }
+    let now: u64 = wall_ns_u64()
+    let id: str = "t${std.text.fmt_hex_u64(now, 16u64)}-${std.text.to_hex(rnd)}".clone()
+    let state_path: str = task_join(root.clone(), "${id}.json")
+    let log_path: str = task_join(root, "${id}.log")
+    if !task_write_private(log_path.clone(), "") {
+        fail tool_error("could not create private task log file")
+    }
+    let ctx: AgentTaskCtx = task_ctx_disabled()
+    ctx.enabled = true
+    ctx.id = id.clone()
+    ctx.state_path = state_path.clone()
+    ctx.pid = 0u64
+    ctx.created_ns = now
+    ctx.started_ns = 0u64
+    ctx.finished_ns = 0u64
+    ctx.goal = task_redact_clip(goal.clone(), 500u64)
+    ctx.dry_run = dry_run
+    ctx.guide_only = guide_only
+    ctx.approval = "".clone()
+    ctx.max_steps = max_steps
+    ctx.provider = "".clone()
+    ctx.step = 0u64
+    ctx.actions = []
+    ctx.usage_in = 0u64
+    ctx.usage_out = 0u64
+    ctx.summary = "".clone()
+    ctx.error = "".clone()
+    ctx.status = "queued".clone()
+    ctx.exit_code = 0u64
+    if !task_write_state(ctx) {
+        task_remove_best_effort(log_path.clone())
+        task_remove_best_effort(state_path.clone())
+        fail tool_error("could not write private task state file")
+    }
+    let cmd: std.sys.Command = std.sys.command(exe)
+    std.sys.arg(mut cmd, "agent".clone())
+    std.sys.arg(mut cmd, goal.clone())
+    std.sys.arg(mut cmd, "--max-steps".clone())
+    std.sys.arg(mut cmd, "${max_steps}")
+    if dry_run { std.sys.arg(mut cmd, "--dry-run".clone()) }
+    if guide_only { std.sys.arg(mut cmd, "--guide-only".clone()) }
+    for i in 0..d.redact_regions.len() {
+        if d.redact_regions.get_cloned(i) is .Some(r) {
+            std.sys.arg(mut cmd, "--redact".clone())
+            std.sys.arg(mut cmd, task_region_arg(r))
+        }
+    }
+    std.sys.arg(mut cmd, "--redact-mode".clone())
+    std.sys.arg(mut cmd, d.redact_mode.name())
+    if !d.audit_log.trim().is_empty() {
+        std.sys.arg(mut cmd, "--audit".clone())
+        std.sys.arg(mut cmd, d.audit_log.trim().clone())
+    }
+    let env_entries: Vec<str> = []
+    let current_env: Vec<(str, str)> = std.sys.Env.vars()
+    for i in 0..current_env.len() {
+        if current_env.get_cloned(i) is .Some(pair) {
+            let name: str = pair.0.clone()
+            if task_env_allowed(name.clone()) && name != "BLOOD_DRIVE_TASK_STATE" && name != "BLOOD_DRIVE_TASK_ID" {
+                env_entries.push("${name}=${pair.1}")
+            }
+        }
+    }
+    env_entries.push("BLOOD_DRIVE_TASK_STATE=${state_path}".clone())
+    env_entries.push("BLOOD_DRIVE_TASK_ID=${id}".clone())
+    cmd.env = .Some(env_entries)
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.File { path: log_path.clone(), append: true },
+        stderr: std.sys.Stream.File { path: log_path.clone(), append: true },
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child: std.sys.IoChild = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => {
+        task_remove_best_effort(state_path.clone())
+        task_remove_best_effort(log_path.clone())
+        fail tool_error("could not start agent task subprocess")
+    } }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(pid) => { let _ = pid; () },
+        .Err(e) => {
+            let std.sys.IoDetachError { child: c2, error: _err } = e
+            c2.abort()
+            task_remove_best_effort(state_path.clone())
+            task_remove_best_effort(log_path.clone())
+            fail tool_error("could not detach agent task subprocess")
+        },
+    }
+    (id, now)
+}
+
+fn task_pid_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0u64 { return false }
+    try { std.sys.Process.kill(pid, 0i32)?; true } catch { std.os.Errno { .. } => false }
+}
+
+fn task_log_tail(log_path: str) -> str needs { std.sys.Fs } {
+    let text_opt: Option<str> = task_read_text_bounded(log_path, 262_144u64)
+    if text_opt is .None { return "".clone() }
+    let text: str = text_opt ?? ""
+    let redacted: str = redact_text(text)
+    let trimmed: str = redacted.trim().clone()
+    let limit: u64 = 2000u64
+    if trimmed.len() <= limit { trimmed } else {
+        let start: u64 = trimmed.floor_char_boundary(trimmed.len() - limit)
+        trimmed[start..trimmed.len()].clone()
+    }
+}
+
+/// Read a task state JSON and produce the redacted bounded poll report.
+pub fn task_poll_json(id: str) -> TaskPollResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if !task_id_valid(id.clone()) {
+        return TaskPollResult { found: false, json: "".clone(), error: "invalid task_id".clone() }
+    }
+    let pair: (str, str) = task_paths(id.clone())
+    let state_path: str = pair.0
+    let log_path: str = pair.1
+    let text_opt: Option<str> = task_read_text_bounded(state_path.clone(), 262_144u64)
+    if text_opt is .None {
+        return TaskPollResult { found: false, json: "".clone(), error: "unknown or expired task_id".clone() }
+    }
+    let text: str = text_opt ?? ""
+    let v: std.json.Value = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => {
+        return TaskPollResult { found: false, json: "".clone(), error: "invalid task state file".clone() }
+    } }
+    if !v.is_object() {
+        return TaskPollResult { found: false, json: "".clone(), error: "invalid task state file".clone() }
+    }
+    let raw_status: str = task_read_str(v, "status").trim().clone()
+    if raw_status != "queued" && raw_status != "running" && raw_status != "done" && raw_status != "failed" && raw_status != "stopped" {
+        return TaskPollResult { found: false, json: "".clone(), error: "invalid task status".clone() }
+    }
+    let task_id: str = task_read_str(v, "task_id").trim().clone()
+    let display_id: str = if task_id.is_empty() { id.clone() } else { task_id }
+    let goal: str = task_redact_clip(task_read_str(v, "goal"), 500u64)
+    let dry_run: bool = task_read_bool(v, "dry_run")
+    let guide_only: bool = task_read_bool(v, "guide_only")
+    let approval: str = task_redact_clip(task_read_str(v, "approval"), 40u64)
+    let max_steps: u64 = task_read_u64(v, "max_steps") ?? 0u64
+    let provider: str = task_redact_clip(task_read_str(v, "provider"), 200u64)
+    let pid: u64 = task_read_u64(v, "pid") ?? 0u64
+    let created_ns: u64 = task_read_u64(v, "created_ns") ?? 0u64
+    let started_ns: u64 = task_read_u64(v, "started_ns") ?? 0u64
+    let updated_ns: u64 = task_read_u64(v, "updated_ns") ?? 0u64
+    let finished_ns: u64 = task_read_u64(v, "finished_ns") ?? 0u64
+    let step: u64 = task_read_u64(v, "step") ?? 0u64
+    let exit_code: u64 = task_read_u64(v, "exit_code") ?? 0u64
+    let error: str = task_redact_clip(task_read_str(v, "error"), 500u64)
+    let summary: str = task_redact_clip(task_read_str(v, "summary"), 500u64)
+    let status: str = raw_status.clone()
+    let now: u64 = wall_ns_u64()
+    if status == "queued" && created_ns > 0u64 && now > created_ns && now - created_ns > 60_000_000_000u64 {
+        status = "failed".clone()
+        if error.is_empty() { error = "task did not start (queued state expired)".clone() }
+        if exit_code == 0u64 { exit_code = 1u64 }
+        if finished_ns == 0u64 { finished_ns = now }
+    }
+    if status == "running" {
+        let alive: bool = task_pid_alive(pid)
+        if !alive && (started_ns > 0u64 || pid > 0u64) {
+            status = "failed".clone()
+            if error.is_empty() { error = "task process exited without reporting completion".clone() }
+            if exit_code == 0u64 { exit_code = 1u64 }
+            if finished_ns == 0u64 { finished_ns = now }
+        }
+    }
+    let terminal: bool = status == "done" || status == "failed" || status == "stopped"
+    let usage_in: u64 = if v.get_view("usage") is .Some(u) { task_read_u64(u.to_owned(), "input_tokens") ?? 0u64 } else { 0u64 }
+    let usage_out: u64 = if v.get_view("usage") is .Some(u) { task_read_u64(u.to_owned(), "output_tokens") ?? 0u64 } else { 0u64 }
+    let log_tail: str = task_log_tail(log_path)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("task_id", display_id)
+    w.field_str("status", status)
+    w.field_str("goal", goal)
+    w.field_bool("dry_run", dry_run)
+    w.field_bool("guide_only", guide_only)
+    w.field_str("approval", approval)
+    w.field_u64("max_steps", max_steps)
+    w.field_u64("step", step)
+    w.field_u64("pid", pid)
+    w.field_u64("created_ns", created_ns)
+    w.field_u64("started_ns", started_ns)
+    w.field_u64("updated_ns", updated_ns)
+    w.field_u64("finished_ns", finished_ns)
+    if terminal {
+        w.field_u64("exit_code", exit_code)
+    }
+    if !provider.is_empty() { w.field_str("provider", provider) }
+    w.key("actions")
+    w.begin_array()
+    if v.get_view("actions") is .Some(actions) {
+        let n: u64 = actions.len()
+        let limit: u64 = if n > 32u64 { 32u64 } else { n }
+        for i in 0..limit {
+            if actions.at_view(i) is .Some(item) {
+                w.str(task_redact_clip(item.as_str() ?? "", 200u64))
+            }
+        }
+    }
+    w.end_array()
+    w.key("usage")
+    w.begin_object()
+    w.field_u64("input_tokens", usage_in)
+    w.field_u64("output_tokens", usage_out)
+    w.end_object()
+    w.field_str("summary", summary)
+    if !error.is_empty() { w.field_str("error", error) }
+    w.field_str("log_tail", log_tail)
+    w.end_object()
+    TaskPollResult { found: true, json: w.finish(), error: "".clone() }
+}
+
+/// True when at least one managed background task is queued or running.
+pub fn task_any_active() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let root: str = task_root()
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => return false }
+    for i in 0..entries.len() {
+        if entries.get_cloned(i) is .Some(e) {
+            if e.name.ends_with(".json") && e.name.len() > 5u64 {
+                let id: str = e.name[0..e.name.len() - 5u64].clone()
+                let poll: TaskPollResult = task_poll_json(id)
+                if poll.found && (poll.json.contains("\"status\":\"running\"") || poll.json.contains("\"status\":\"queued\"")) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}

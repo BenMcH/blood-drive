@@ -127,7 +127,25 @@ fn agent_audit(cfg: Config, event: str, step: u64, action: str, status: str, err
     }
 }
 
+fn agent_task_save(tc: AgentTaskCtx) needs { std.sys.Fs, std.sys.Clock } {
+    if tc.enabled { let _ = task_write_state(tc); () }
+}
+
 pub fn agent_cli(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, http.Client, LinuxInput } {
+    let state_path: str = (std.sys.Env.var("BLOOD_DRIVE_TASK_STATE") ?? "").trim().clone()
+    if state_path.is_empty() {
+        let tc: AgentTaskCtx = task_ctx_disabled()
+        return agent_cli_body(args, start, mut tc)
+    }
+    let id: str = (std.sys.Env.var("BLOOD_DRIVE_TASK_ID") ?? "").trim().clone()
+    let ctx: AgentTaskCtx = task_ctx_start(id, state_path)
+    agent_task_save(ctx)
+    let code: u8 = agent_cli_body(args, start, mut ctx)
+    task_ctx_finalize(mut ctx, code)
+    code
+}
+
+fn agent_cli_body(args: Vec<str>, start: u64, mut tc: AgentTaskCtx) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, http.Client, LinuxInput } {
     let provider_arg: str = ""
     let model_arg: str = ""
     let base_arg: str = ""
@@ -146,9 +164,15 @@ pub fn agent_cli(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.
         let a: str = args.get_cloned(i) ?? ""
         if a == "--help" || a == "-h" {
             aout(agent_usage())
+            task_record_summary(mut tc, "usage displayed")
             return 0
         } else if a == "--provider" || a == "--model" || a == "--base-url" || a == "--protocol" || a == "--approval" || a == "--max-steps" {
-            if i + 1 >= args.len() { aerrln("missing value for ${a}"); return 2 }
+            if i + 1 >= args.len() {
+                let msg: str = "missing value for ${a}"
+                aerrln(msg)
+                task_record_error(mut tc, msg)
+                return 2
+            }
             i += 1
             let v: str = args.get_cloned(i) ?? ""
             if a == "--provider" { provider_arg = v }
@@ -157,14 +181,29 @@ pub fn agent_cli(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.
             else if a == "--protocol" { style_arg = v }
             else if a == "--approval" { approval_arg = v }
             else if a == "--max-steps" {
-                if parse_u64_strict(v) is .Some(n) { max_steps_opt = .Some(n) } else { aerrln("invalid --max-steps: ${v}"); return 2 }
+                if parse_u64_strict(v) is .Some(n) { max_steps_opt = .Some(n) } else {
+                    let msg: str = "invalid --max-steps: ${v}"
+                    aerrln(msg)
+                    task_record_error(mut tc, msg)
+                    return 2
+                }
             }
         } else if a == "--redact" || a == "--redact-mode" || a == "--audit" {
-            if i + 1u64 >= args.len() { aerrln("missing value for ${a}"); return 2 }
+            if i + 1u64 >= args.len() {
+                let msg: str = "missing value for ${a}"
+                aerrln(msg)
+                task_record_error(mut tc, msg)
+                return 2
+            }
             i += 1
             let v: str = args.get_cloned(i) ?? ""
             if a == "--redact" {
-                if parse_redact_region(v.clone()) is .Some(r) { redact_regions.push(r) } else { aerrln("invalid --redact region: ${v} (want x,y,w,h)"); return 2 }
+                if parse_redact_region(v.clone()) is .Some(r) { redact_regions.push(r) } else {
+                    let msg: str = "invalid --redact region: ${v} (want x,y,w,h)"
+                    aerrln(msg)
+                    task_record_error(mut tc, msg)
+                    return 2
+                }
             } else if a == "--redact-mode" {
                 redact_mode_arg = v.trim().clone()
             } else {
@@ -177,8 +216,10 @@ pub fn agent_cli(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.
         } else if a == "--guide-only" {
             guide_flag = true
         } else if a.starts_with("--") {
-            aerrln("unknown option: ${a}")
+            let msg: str = "unknown option: ${a}"
+            aerrln(msg)
             aout(agent_usage())
+            task_record_error(mut tc, msg)
             return 2
         } else {
             goal_parts.push(a)
@@ -188,35 +229,76 @@ pub fn agent_cli(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.
     if goal_parts.is_empty() {
         aerrln("agent needs a goal")
         aout(agent_usage())
+        task_record_error(mut tc, "agent needs a goal")
         return 2
     }
     let goal: str = std.text.join(goal_parts, " ")
-    let cfg: Config = try { load_config(provider_arg, model_arg, base_arg, style_arg)? } catch { BadInput { message } => { aerrln("config error: ${message}"); return 2 } }
+    if tc.enabled {
+        tc.goal = task_redact_clip(goal.clone(), 500u64)
+        agent_task_save(tc)
+    }
+    let cfg: Config = try { load_config(provider_arg, model_arg, base_arg, style_arg)? } catch { BadInput { message } => {
+        let msg: str = "config error: ${message}"
+        aerrln(msg)
+        task_record_error(mut tc, msg)
+        return 2
+    } }
     if !approval_arg.trim().is_empty() {
         let p: Option<Approval> = parse_approval(approval_arg)
-        if p is .Some(v) { cfg.approval = v } else { aerrln("invalid --approval: ${approval_arg} (want ask|smart|auto)"); return 2 }
+        if p is .Some(v) { cfg.approval = v } else {
+            let msg: str = "invalid --approval: ${approval_arg} (want ask|smart|auto)"
+            aerrln(msg)
+            task_record_error(mut tc, msg)
+            return 2
+        }
     }
     if dry_run_flag { cfg.dry_run = true }
     if guide_flag { cfg.guide_only = true }
     if !redact_regions.is_empty() { cfg.redact_regions = redact_regions }
     if !redact_mode_arg.is_empty() {
-        if parse_redact_mode(redact_mode_arg.clone()) is .Some(m) { cfg.redact_mode = m } else { aerrln("invalid --redact-mode: ${redact_mode_arg} (want solid|blur)"); return 2 }
+        if parse_redact_mode(redact_mode_arg.clone()) is .Some(m) { cfg.redact_mode = m } else {
+            let msg: str = "invalid --redact-mode: ${redact_mode_arg} (want solid|blur)"
+            aerrln(msg)
+            task_record_error(mut tc, msg)
+            return 2
+        }
     }
     if !audit_arg.is_empty() { cfg.audit_log = audit_arg }
     if max_steps_opt is .Some(n) {
-        if n < 1 || n > 100 { aerrln("--max-steps must be 1..100"); return 2 }
+        if n < 1 || n > 100 {
+            let msg: str = "--max-steps must be 1..100"
+            aerrln(msg)
+            task_record_error(mut tc, msg)
+            return 2
+        }
         cfg.max_steps = n
     }
-    if cfg.max_steps < 1 || cfg.max_steps > 100 { aerrln("BLOOD_DRIVE_MAX_STEPS must be 1..100"); return 2 }
+    if cfg.max_steps < 1 || cfg.max_steps > 100 {
+        let msg: str = "BLOOD_DRIVE_MAX_STEPS must be 1..100"
+        aerrln(msg)
+        task_record_error(mut tc, msg)
+        return 2
+    }
     if cfg.max_actions_per_step < 1 || cfg.max_actions_per_step > 8 { cfg.max_actions_per_step = 8 }
     if !cfg.audit_log.is_empty() {
         let ok: bool = try { audit_init(cfg.audit_log.clone())?; true } catch { ToolError { message } => { aerrln("audit log error: ${message}"); false } }
-        if !ok { return 2 }
+        if !ok {
+            task_record_error(mut tc, "audit log initialization failed")
+            return 2
+        }
     }
     if !cfg.dry_run && !cfg.guide_only {
         // Header before any provider call; key is redacted to length only.
     }
     let provider_line: str = status_redacted_provider(cfg)
+    if tc.enabled {
+        tc.dry_run = cfg.dry_run
+        tc.guide_only = cfg.guide_only
+        tc.approval = cfg.approval.name()
+        tc.max_steps = cfg.max_steps
+        tc.provider = task_redact_clip(provider_line.clone(), 200u64)
+        agent_task_save(tc)
+    }
     let d: Driver = driver_new(false, cfg.guide_only, cfg.dry_run, cfg.screen_region, cfg.capture_override.clone(), cfg.input_override.clone(), cfg.overlay_override.clone(), provider_line)
     d.redact_regions = cfg.redact_regions.clone()
     d.redact_mode = cfg.redact_mode
@@ -235,10 +317,17 @@ pub fn agent_cli(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.
     let audit_warned: bool = false
     while step <= cfg.max_steps {
         if stop_signal_requested(session_start) { return agent_stop(mut d) }
-        let obs: Observation = try { d.observe()? } catch { ToolError { message } => { aerrln("capture failed: ${message}"); return 1 } }
+        if tc.enabled {
+            tc.step = step
+            agent_task_save(tc)
+        }
+        let obs: Observation = try { d.observe()? } catch { ToolError { message } => { aerrln("capture failed: ${message}"); task_record_error(mut tc, "capture failed: ${message}"); return 1 } }
         let ctx: str = build_context(goal, step, cfg, obs.view, history, last_result)
         aoutln("[step ${step}] ${cfg.provider.model} looking at ${obs.width}x${obs.height} (${obs.backend})")
-        let reply: ProviderReply = try { request_plan(cfg.provider, ctx, obs.png.clone(), cfg.request_timeout_ms)? } catch { ProviderError { message } => { let safe_message: str = redact_text(message); aerrln("provider error: ${safe_message}"); audit_warned = agent_audit(cfg, "provider_error", step, "", "error", safe_message, 0u64, 0u64, audit_warned); return 1 } }
+        let reply: ProviderReply = try { request_plan(cfg.provider, ctx, obs.png.clone(), cfg.request_timeout_ms)? } catch { ProviderError { message } => { let safe_message: str = redact_text(message); aerrln("provider error: ${safe_message}"); task_record_error(mut tc, "provider error: ${safe_message}"); audit_warned = agent_audit(cfg, "provider_error", step, "", "error", safe_message, 0u64, 0u64, audit_warned); return 1 } }
+        task_record_usage(mut tc, reply.usage_in, reply.usage_out)
+        if !reply.summary.is_empty() { task_record_summary(mut tc, reply.summary.clone()) }
+        agent_task_save(tc)
         let plan_desc: str = describe_actions_redacted(reply.actions)
         aoutln("[step ${step}] plan: ${plan_desc}")
         if !reply.summary.is_empty() { aoutln("  summary: ${redact_text(reply.summary)}") }
@@ -250,7 +339,10 @@ pub fn agent_cli(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.
             history_push(mut history, "step ${step}: model plan rejected (${safe_problem})")
             last_result = "invalid plan: ${safe_problem}"
             audit_warned = agent_audit(cfg, "plan", step, "", "rejected", safe_problem, reply.usage_in, reply.usage_out, audit_warned)
-            if cfg.dry_run || cfg.guide_only || once { return 1 }
+            if cfg.dry_run || cfg.guide_only || once {
+                task_record_error(mut tc, "invalid plan: ${safe_problem}")
+                return 1
+            }
             step += 1
             continue
         }
@@ -263,6 +355,8 @@ pub fn agent_cli(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.
             if stop_signal_requested(session_start) { return agent_stop(mut d) }
             let a: Action = reply.actions.get_cloned(ai) ?? Action.Wait { ms: 0 }
             let desc: str = redact_description(a.clone())
+            task_record_action(mut tc, desc.clone())
+            agent_task_save(tc)
             match a {
                 .Done { .. } => (),
                 .Ask { .. } => (),
@@ -331,6 +425,7 @@ pub fn agent_cli(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.
                             history_push(mut history, "step ${step}: ${desc} -> not approved")
                             last_result = "not approved by user"
                             audit_warned = agent_audit(cfg, "action", step, desc, "not_approved", "", 0u64, 0u64, audit_warned)
+                            task_record_error(mut tc, "action not approved")
                             halted = true
                             exit_code = 1
                             break
@@ -357,14 +452,23 @@ pub fn agent_cli(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.
         if halted { return exit_code }
         if ask_text is .Some(q) {
             aoutln("question: ${redact_text(q)}")
+            task_record_summary(mut tc, "question: ${redact_text(q)}")
             return 0
         }
         if done_text is .Some(t) {
             aoutln("done: ${redact_text(t)}")
+            task_record_summary(mut tc, t.clone())
             return 0
         }
         if cfg.dry_run || cfg.guide_only || once {
             if cfg.dry_run { aoutln("dry-run complete (no input was injected)") }
+            if cfg.dry_run {
+                task_record_summary(mut tc, "dry-run complete (no input was injected)")
+            } else if cfg.guide_only {
+                task_record_summary(mut tc, "guide-only complete (no input was injected)")
+            } else {
+                task_record_summary(mut tc, "once complete")
+            }
             return 0
         }
         if executed_input && cfg.settle_ms > 0 {
@@ -373,5 +477,6 @@ pub fn agent_cli(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.
         step += 1
     }
     aoutln("stopped: reached max steps (${cfg.max_steps})")
+    task_record_error(mut tc, "reached max steps (${cfg.max_steps})")
     1
 }

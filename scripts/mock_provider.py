@@ -98,5 +98,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200, resp)
 
 
-print("mock provider listening on 127.0.0.1:%d mode=%s" % (PORT, MODE), flush=True)
-HTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+server = HTTPServer(("127.0.0.1", PORT), Handler)
+print("mock provider listening on 127.0.0.1:%d mode=%s" % (server.server_address[1], MODE), flush=True)
+server.serve_forever()

@@ -151,6 +151,62 @@ def decide_reply(system, user_text):
             "confidence": 0.91,
             "description": "Located Save button in toolbar",
         }), False
+    if task == "decide" or "typed decision helper" in system:
+        questions = ctx.get("questions")
+        if not isinstance(questions, list):
+            return json.dumps({"error": "missing questions"}), False
+        text = str(ctx.get("text", "")).lower()
+        names = []
+        for q in questions:
+            if isinstance(q, dict):
+                names.append(str(q.get("name", "")).lower())
+        all_hints = " ".join(names) + " " + text
+        if "badjson" in all_hints:
+            return "this is not JSON at all", False
+        if "truncated" in all_hints:
+            return '{"answers":[{"name":"x"', True
+        answers = []
+        for q in questions:
+            if not isinstance(q, dict):
+                continue
+            name = str(q.get("name", ""))
+            qtype = str(q.get("type", ""))
+            low = (name + " " + str(q.get("instructions", ""))).lower()
+            if low.strip() == "missing" or ("missing" in low and "answer" in low):
+                continue
+            confidence = 0.82
+            reason = "mock predicate"
+            if qtype == "predicate":
+                value = True
+                if "badtype" in low:
+                    value = "yes"
+                if "badrange" in low or "badconf" in low:
+                    confidence = 1.4
+            elif qtype == "choice":
+                choices = q.get("choices")
+                first = str(choices[0]) if isinstance(choices, list) and choices else "default"
+                value = first
+                reason = "mock choice"
+                if "badchoice" in low:
+                    value = "NotInChoices"
+            elif qtype == "score":
+                value = 0.63
+                reason = "mock score"
+                if "badrange" in low or "badscore" in low:
+                    value = 1.5
+                elif "badtype" in low:
+                    value = "high"
+            elif qtype == "bbox":
+                value = {"x": 100, "y": 200, "width": 200, "height": 100}
+                reason = "mock bbox"
+                if "badbbox" in low or "badbox" in low:
+                    value = {"x": 950, "y": 200, "width": 200, "height": 100}
+                elif "badtype" in low:
+                    value = "box"
+            else:
+                value = None
+            answers.append({"name": name, "type": qtype, "value": value, "confidence": confidence, "reason": reason})
+        return json.dumps({"answers": answers}), False
     if task == "verify" or "visual verification helper" in system:
         expected = str(ctx.get("expected", ""))
         low = expected.lower()
@@ -207,7 +263,20 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": {"message": "mock wire-shape check failed"}})
             return
         system, user_text, has_png = parsed
-        if not has_png:
+        ctx = {}
+        try:
+            parsed_ctx = json.loads(user_text)
+            if isinstance(parsed_ctx, dict):
+                ctx = parsed_ctx
+        except Exception:
+            pass
+        is_decide = ctx.get("task") == "decide" or "typed decision helper" in system
+        if is_decide:
+            expects_png = isinstance(ctx.get("screenshot"), dict)
+            if expects_png != has_png:
+                self.send_json(400, {"error": {"message": "mock decide image attach mismatch"}})
+                return
+        elif not has_png:
             self.send_json(400, {"error": {"message": "mock expected PNG screenshot"}})
             return
         content, truncated = decide_reply(system, user_text)

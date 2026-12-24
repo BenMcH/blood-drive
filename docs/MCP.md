@@ -44,10 +44,16 @@ safety floor, user takeover, and guide-only rules always apply.
 Implemented tools registered by `tools/list`:
 
 - `desktop_status`, `desktop_observe`, `desktop_annotate`, `desktop_act`,
-  `desktop_undo`, `desktop_stop`, `desktop_locate`, `desktop_verify`.
+  `desktop_undo`, `desktop_stop`, `desktop_locate`, `desktop_verify`,
+  `desktop_decide`, `agent_run`, `agent_poll` (11 tools).
 
-Still planned and **not registered** by this build: `agent_run`, `agent_poll`
-(async autonomous loops) and the loopback desktop bridge.
+There is **no loopback desktop bridge** in this build. Unlike open-skydive's
+optional `127.0.0.1` HTTP bridge with bearer token + private discovery file,
+blood-drive's MCP server is launched directly over stdio by the MCP client on
+the same machine. Direct stdio covers the same host-local use case without an
+extra listening port, token, discovery file or bridge lifecycle; tool safety
+(`live`, server `--allow-live`, guide-only, secret floor, stop marker) stays
+in one process. No bridge endpoints/token surface are exposed.
 
 | Tool | Tier | Description |
 | --- | --- | --- |
@@ -59,8 +65,9 @@ Still planned and **not registered** by this build: `agent_run`, `agent_poll`
 | `desktop_stop` | MVP | Immediately cancel pending MCP calls and agent tasks, stop input dispatch, and clear overlays. |
 | `desktop_locate` | Implemented | Locate one UI target with the configured vision model; returns validated JSON with pixel bbox/center and normalized 0..1000 bbox, confidence, description, usage; optional annotation dry-run/live. Never injects input. |
 | `desktop_verify` | Implemented | Read-only visual verification of `expected` outcome against the current/supplied PNG; returns `verified`, `failed`, or `uncertain` with confidence/explanation and optional OCR boxes. Never acts. |
-| `agent_run` | Planned | Start an async capture → model → action loop for a goal; returns a `task_id`. Not registered yet. |
-| `agent_poll` | Planned | Poll an `agent_run` task. Not registered yet. |
+| `desktop_decide` | Implemented | Ask 1–8 typed questions (`predicate`, `choice`, `score`, `bbox`) about the current view, supplied PNG or text with the configured vision model; strict local validation of every answer; never acts or annotates. |
+| `agent_run` | Implemented | Start an async capture → model → action loop in a detached background `blood-drive agent` subprocess for a `goal`; returns a `task_id` immediately. Dry-run by default; live requires `live:true` and server `--allow-live`; host approval policy applies. |
+| `agent_poll` | Implemented | Read state/progress of an `agent_run` task: status (`queued|running|done|failed|stopped`), step, redacted actions, exit code, summary, bounded redacted log tail and usage. Refuses invalid/traversal/symlink task ids. |
 
 ### Shared conventions
 
@@ -99,7 +106,41 @@ Still planned and **not registered** by this build: `agent_run`, `agent_poll`
   `ocr_note` (install `tesseract-ocr` and e.g. `tesseract-ocr-eng`). The
   tesseract subprocess receives a minimal environment with no provider keys;
   its temporary PNG is deleted.
-- **Provider resolution for locate/verify**: config is loaded lazily per call
+- **`desktop_decide` inputs/attachment**: `questions` is 1–8 objects with
+  unique `name` (1–64 chars), `type` in `predicate|choice|score|bbox`, optional
+  `instructions` (<= 500 chars), and for `choice` a unique `choices` array of
+  1–20 strings (1–100 chars each). Optional `text` <= 4000 chars, optional
+  `model` override <= 200 chars. `image_path`/`image_url` are mutually
+  exclusive PNG inputs as above. With text present a screenshot is **not**
+  attached unless `include_screen:true`; with no text a screenshot is captured
+  by default; an explicit image always attaches. With no image and empty text
+  the call is rejected. Screen/OCR/text are framed as untrusted data and never
+  executed as instructions.
+- **`desktop_decide` reply validation**: reply must be exactly
+  `{"answers":[{"name","type","value","confidence","reason"}]}` with every
+  requested question answered exactly once (any order): predicate is a JSON
+  boolean; choice is exactly one listed choice; score is a finite number
+  0..1; bbox is `{x,y,width,height}` with positive width/height, coordinates
+  0..1000 and x+width/y+height <= 1000; confidence is 0..1; reason optional
+  string <= 2000 chars. Missing/extra/duplicate names, wrong `type` tag/value
+  type, out-of-range numbers, unknown choices, malformed JSON, refusals and
+  truncated replies return `isError:true` and never act.
+- **Async agent task inputs**: `agent_run` requires `goal` (trimmed 1–2000
+  chars), optional `live` (default false), `dry_run` (optional; defaults to
+  true unless `live:true` AND server `--allow-live`; `dry_run:false` requires
+  `live:true`), `guide_only` (request annotation-only; server guide-only mode
+  always applies) and `max_steps` (1–100, default `BLOOD_DRIVE_MAX_STEPS` or
+  12). There is no client approval field and no client self-approval.
+  `agent_poll` requires `task_id` matching `^[a-z0-9-]{8,80}$`.
+- **Async task state/log layout**: tasks live under
+  `${BLOOD_DRIVE_TASK_DIR}` if set, else
+  `${XDG_STATE_HOME:-~/.local/state}/blood-drive/tasks`; `<task_id>.json`
+  holds state/progress and `<task_id>.log` holds the child agent's redacted
+  output. Directories are created `0700` (POSIX), files written `0600` and
+  symlinked/non-regular state/log files are refused. Stale files older than
+  `BLOOD_DRIVE_TASK_TTL_SECONDS` (default 604800 = 7 days) are removed when
+  `agent_run`/`agent_poll` is called. See §4 for lifecycle/approval limits.
+- **Provider resolution for locate/verify/decide**: config is loaded lazily per call
   from process env/.env exactly like `agent` (`OPENAI_API_KEY`,
   `OPENCODE_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`,
   `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, or `BLOOD_DRIVE_API_KEY` with
@@ -553,6 +594,147 @@ schemas.
       },
       "additionalProperties": false
     }
+  },
+  {
+    "name": "desktop_decide",
+    "description": "Ask 1 to 8 typed questions (predicate, choice, score, bbox) about the current view, a supplied PNG, or provided text using the configured vision model. Returns strict validated JSON answers with confidence and reason plus usage/source/image metadata. Never injects input or annotates. Text-only calls attach no screenshot unless include_screen:true; explicit image_path/image_url always attaches.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "questions"
+      ],
+      "properties": {
+        "questions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "description": "Typed questions; each names a predicate, choice, score or bbox to answer.",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "type"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "predicate",
+                  "choice",
+                  "score",
+                  "bbox"
+                ]
+              },
+              "instructions": {
+                "type": "string",
+                "maxLength": 500
+              },
+              "choices": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 20,
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 100
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 4000,
+          "description": "Optional untrusted text context; with text present screenshots are not attached unless include_screen is true."
+        },
+        "include_screen": {
+          "type": "boolean",
+          "description": "Attach a screenshot. Defaults to false when text is provided and true otherwise; explicit image_path/image_url always attaches."
+        },
+        "model": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Optional model id override for this call only."
+        },
+        "image_path": {
+          "type": "string",
+          "description": "Regular non-symlink PNG file (<= 10 MiB) instead of capturing."
+        },
+        "image_url": {
+          "type": "string",
+          "description": "data:image/png;base64,... (<= 10 MiB) instead of capturing."
+        }
+      },
+      "not": {
+        "required": [
+          "image_path",
+          "image_url"
+        ]
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "agent_run",
+    "description": "Start an asynchronous capture -> model -> action loop for a goal and return a task_id immediately. Dry-run by default: live input requires live:true AND a server started with --allow-live; host approval policy applies and background tasks have no interactive stdin (approval-required actions are denied unless BLOOD_DRIVE_APPROVAL=auto). guide_only never injects input. Poll with agent_poll.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "goal"
+      ],
+      "properties": {
+        "goal": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "live": {
+          "type": "boolean",
+          "default": false
+        },
+        "dry_run": {
+          "type": "boolean",
+          "description": "Optional override; defaults to true unless live:true and the server was started with --allow-live. dry_run:false requires live:true."
+        },
+        "guide_only": {
+          "type": "boolean",
+          "default": false,
+          "description": "Request annotation-only guidance; server guide-only mode is always applied."
+        },
+        "max_steps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "Step cap (default: BLOOD_DRIVE_MAX_STEPS or 12)."
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "agent_poll",
+    "description": "Read the status, progress, redacted actions, exit code, summary, bounded redacted log tail and usage of an agent_run task. Returns queued|running|done|failed|stopped; refuses traversal/symlink task ids and reports unknown/expired tasks as isError.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "task_id"
+      ],
+      "properties": {
+        "task_id": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 80,
+          "pattern": "^[a-z0-9-]+$"
+        }
+      },
+      "additionalProperties": false
+    }
   }
 ]
 ```
@@ -614,12 +796,85 @@ schemas.
   carry `ocr_available:false`, `ocr_note`, and `ocr:[]`. Verify is read-only
   and never calls `desktop_act`/input dispatch.
 
+- `desktop_decide`:
+  ```json
+  {
+    "answers": [
+      {"name": "visible", "type": "predicate", "value": true, "confidence": 0.95, "reason": "Save button is visible"},
+      {"name": "theme", "type": "choice", "value": "dark", "confidence": 0.88, "reason": "Dark background"},
+      {"name": "readability", "type": "score", "value": 0.7, "confidence": 0.8, "reason": "Clear text"},
+      {"name": "save_box", "type": "bbox", "value": {"x": 100, "y": 200, "width": 200, "height": 100}, "confidence": 0.91, "reason": "Toolbar"}
+    ],
+    "source": "capture|image_path|image_url|text",
+    "question_count": 4,
+    "view": {"x": 0.0, "y": 0.0, "width": 1280.0, "height": 720.0},
+    "image": {"width": 1280, "height": 720},
+    "usage": {"input_tokens": 123, "output_tokens": 34}
+  }
+  ```
+  Answers are returned in request order. `view`/`image` are present only when
+  an image (captured or supplied) was attached; text-only calls return
+  `"source":"text"` and omit them. Invalid/truncated/refused model replies or
+  failed validation return `isError:true` and never act/annotate.
+- `agent_run` (immediate response):
+  ```json
+  {
+    "task_id": "t18f4...-317c...",
+    "status": "queued",
+    "goal": "<redacted/clipped goal>",
+    "dry_run": true,
+    "guide_only": false,
+    "max_steps": 2,
+    "created_ns": 1798081410650150646,
+    "note": "background tasks have no interactive stdin; approval-required actions are denied unless BLOOD_DRIVE_APPROVAL=auto"
+  }
+  ```
+  `note` is present only for non-dry-run live requests. Goal, action
+  descriptions, errors and log text are redacted; provider keys and images
+  never appear in state/log/poll output. `agent_run` returns `isError:true`
+  without spawning for invalid args, live without server `--allow-live`, or
+  `dry_run:false` without `live:true`.
+- `agent_poll`:
+  ```json
+  {
+    "task_id": "t18f4...-317c...",
+    "status": "queued|running|done|failed|stopped",
+    "goal": "<redacted goal>",
+    "dry_run": true,
+    "guide_only": false,
+    "approval": "smart",
+    "max_steps": 2,
+    "step": 1,
+    "pid": 12345,
+    "created_ns": 1798081410650150646,
+    "started_ns": 1798081410652453966,
+    "updated_ns": 1798081410653419569,
+    "finished_ns": 0,
+    "exit_code": 0,
+    "provider": "custom:mock-vision @ http://127.0.0.1:.../v1 [chat] key=set (8 chars)",
+    "actions": ["click(500,500 left)"],
+    "usage": {"input_tokens": 123, "output_tokens": 45},
+    "summary": "dry-run complete (no input was injected)",
+    "error": "<redacted error when failed>",
+    "log_tail": "<bounded redacted tail>"
+  }
+  ```
+  `exit_code` is included for terminal statuses (`done|failed|stopped`);
+  `error` only when non-empty; `provider` only once configured. `pid` is the
+  detached child's PID (0 while queued). A queued task that never starts
+  (>60 s) or a running task whose process exited without writing a terminal
+  state is reported as `failed` with an explanation. Invalid/traversal/
+  symlink/unknown/expired task ids return `isError:true`.
+
 Unverified/limited paths: real hosted vision providers were not called with
 paid credentials here (tests use local mock HTTP providers for Chat,
 Responses and Anthropic wire styles); real `tesseract` was not installed on
 the test host (parser is unit-tested and integration uses a synthetic fake
 `tesseract`); only the single `primary` view is selectable; macOS remains
-unverified on real hardware.
+unverified on real hardware. `desktop_decide` and async `agent_run`/`agent_poll`
+are verified against local mock providers + fake desktop; no real hosted
+provider calls were made, and detached-task kill/crash detection is covered by
+pid checks rather than a full job-control supervisor.
 
 ## 3. stdio transport and JSON-RPC framing
 
@@ -700,16 +955,17 @@ blood-drive response:
   internal error. Include no secrets or stack traces in error messages.
 - Concurrency: queue normal tool calls in order, but handle `ping`,
   `notifications/cancelled`, and `desktop_stop` immediately. `desktop_stop`
-  aborts all in-flight calls/tasks, cancels pending approvals, releases held
-  inputs, clears overlays when `clear!==false`, and returns promptly even if a
-  slow provider call is still unwinding.
+  aborts in-flight calls, writes the emergency-stop marker (detached
+  `agent_run` tasks stop at their next check), cancels pending approvals,
+  releases held inputs, clears overlays when `clear!==false`, and returns
+  promptly even if a slow provider call is still unwinding.
 
 ## 4. Safety and implementation notes
 
 - **Dry-run default**: `desktop_act`, `desktop_annotate` (drawing),
   `desktop_locate` (annotation), and `agent_run` all validate/plan without OS
   input unless `live:true` **and** server live opt-in **and** active desktop
-  session. `desktop_observe`, `desktop_status`, `desktop_verify`,
+  session. `desktop_decide` and `desktop_verify` are read-only by design. `desktop_observe`, `desktop_status`, `desktop_verify`,
   `desktop_stop` are non-actuating.
 - **Approval**: live input must pass host approval policy (`always` default;
   optional `smart`/`turbo` only if enabled by host; safety floor is
@@ -719,8 +975,11 @@ blood-drive response:
   confirmation path), redacted in dry-run output/audit, and under agent
   `ask`/`smart` requires explicit confirmation with a redacted description
   (auto mode refuses). The model/MCP cannot approve its own action; `live` is
-  only an opt-in request, not approval. See `docs/SAFETY.md` for patterns and
-  false-positive/negative limits.
+  only an opt-in request, not approval. Background `agent_run` tasks have no
+  interactive stdin, so approval-required actions under `ask`/`smart` are
+  denied (task fails with `action not approved`); `BLOOD_DRIVE_APPROVAL=auto`
+  is required for live consequential actions. See `docs/SAFETY.md` for patterns
+  and false-positive/negative limits.
 - **Redaction/audit**: configured redaction rectangles apply before screenshots
   leave the process (agent provider calls and `desktop_observe` results,
   including supplied `image_path`/`image_url`); dimensions/coords stay
@@ -757,8 +1016,41 @@ blood-drive response:
   `ocr_available:false` notes when unavailable. Supplied images are PNG-only
   (<=10 MiB, non-symlink path or PNG data URL); only monitor `primary`/`0` is
   supported and other monitor values are rejected.
-- **Still planned**: `agent_run`/`agent_poll` wrap the capture/action loop with
-  `max_steps`, approval checkpoints and cancellation, and a loopback desktop
-  bridge can expose `127.0.0.1` + bearer token + private discovery file with
-  `GET /v1/status`, `GET /v1/observe`, `POST /v1/annotate`, `POST /v1/act`,
-  `POST /v1/stop` while keeping tool semantics identical.
+- **Decision helper implemented**: `desktop_decide` reuses the same provider
+  transport and untrusted-screen framing as locate/verify. Replies are
+  validated locally against the exact requested question set/type/ranges,
+  variation from `choice` values or bbox bounds is rejected, and the tool never
+  annotates/injects input. `text` calls avoid screen upload unless
+  `include_screen:true` or an explicit image is supplied. Supplied PNGs are
+  redacted like captured frames when redaction regions are configured.
+- **Async agent tasks implemented**: `agent_run` spawns the current
+  `blood-drive` executable as `agent <goal> ...` with explicit argv (never a
+  shell), stdin `/dev/null`, stdout/stderr appended to a private `0600` log,
+  and a whitelisted environment preserving provider config/keys,
+  redaction/audit/approval/guide/region/backend settings plus runtime display
+  variables. It writes a private queued state file then detaches; the child
+  updates redacted progress/usage/actions and a terminal status/exit code.
+  `task_id` is generated from wall-clock hex + random bytes; `agent_poll` reads
+  only regular non-symlink files under the private task root, re-redacts all
+  strings, bounds `log_tail` to ~2000 chars, and treats dead/orphaned running
+  tasks as failed. `blood-drive stop` stops a running task at its next check
+  (child exits 130 -> `stopped`). Stale files are cleaned by age
+  (`BLOOD_DRIVE_TASK_TTL_SECONDS`, default 604800). Background tasks have no
+  interactive stdin: live `ask`/`smart` approval prompts read EOF and deny
+  approval-required actions, so consequential live actions require the server
+  environment `BLOOD_DRIVE_APPROVAL=auto` (still subject to the secret-like
+  text refusal and destructive-key refusal); dry-run/guide-only tasks need no
+  approval. The child inherits the server's provider configuration; missing
+  credentials fail the task cleanly with `config error` in state/log instead
+  of requiring a key at server startup. Known limits: goal text is passed in
+  child argv (so avoid secrets in goals; state/log redact it), a task is bound
+  to the local `blood-drive` executable path, there is no per-task cancel RPC
+  (use emergency stop or process kill), and task logs/state persist until TTL.
+- **No loopback bridge (by design)**: open-skydive's optional loopback bridge
+  exists to connect a desktop app to external MCP clients; blood-drive's MCP
+  server is directly spawned by the client over stdio with the same
+  observation/annotation/execution tools. Omitting `127.0.0.1` HTTP endpoints,
+  bearer tokens and discovery files removes an entire listening-port/token
+  surface and keeps approval/dry-run/stop policy in one process. Tests and
+  docs therefore cover stdio MCP only; no loopback bridge endpoints are
+  registered.

@@ -12,7 +12,7 @@ fn jstr(v: std.json.Value, key: str) -> str {
     if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
 }
 
-fn call_line(line: str, mut d: Driver) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput, http.Client } {
+fn call_line(line: str, mut d: Driver) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput, http.Client, std.sys.Random } {
     let response: str = handle_mcp_line(line, mut d)
     std.json.Value.parse(response) ?? .Null
 }
@@ -37,18 +37,21 @@ test "mcp initialize and tools list" {
         assert jstr(jget(r0, "serverInfo"), "name") == "blood-drive"
         let listed: std.json.Value = call_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, mut d)
         let tools: std.json.Value = jget(jget(listed, "result"), "tools")
-        assert tools.len() == 8
+        assert tools.len() == 11
         let names: str = ""
         for i in 0..tools.len() {
             let t: std.json.Value = jidx(tools, i)
             names = "${names} ${jstr(t, "name")}"
-            if jstr(t, "name") == "desktop_locate" || jstr(t, "name") == "desktop_verify" || jstr(t, "name") == "desktop_undo" {
+            if jstr(t, "name") == "desktop_locate" || jstr(t, "name") == "desktop_verify" || jstr(t, "name") == "desktop_undo" || jstr(t, "name") == "desktop_decide" || jstr(t, "name") == "agent_run" || jstr(t, "name") == "agent_poll" {
                 assert jstr(jget(t, "inputSchema"), "type") == "object"
             }
         }
         assert names.contains("desktop_locate")
         assert names.contains("desktop_verify")
         assert names.contains("desktop_undo")
+        assert names.contains("desktop_decide")
+        assert names.contains("agent_run")
+        assert names.contains("agent_poll")
         assert handle_mcp_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, mut d) == ""
         }
         }

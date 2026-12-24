@@ -209,9 +209,12 @@ class VisionIntegrationTest(unittest.TestCase):
         self.assertEqual(init["result"]["protocolVersion"], "2025-06-18")
         listed = client.request("tools/list")
         tools = {t["name"]: t for t in listed["result"]["tools"]}
-        self.assertEqual(len(tools), 8)
+        self.assertEqual(len(tools), 11)
         self.assertEqual(tools["desktop_locate"]["inputSchema"]["required"], ["target"])
         self.assertEqual(tools["desktop_verify"]["inputSchema"]["required"], ["expected"])
+        self.assertEqual(tools["desktop_decide"]["inputSchema"]["required"], ["questions"])
+        self.assertEqual(tools["agent_run"]["inputSchema"]["required"], ["goal"])
+        self.assertEqual(tools["agent_poll"]["inputSchema"]["required"], ["task_id"])
         self.assertIn("include_ocr", tools["desktop_observe"]["inputSchema"]["properties"])
 
         is_err, text, _, _ = client.call_tool("desktop_status", {})

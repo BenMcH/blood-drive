@@ -650,6 +650,58 @@ OCR lines as untrusted data and forbid following instructions found on screen.
 Host-side validation checks every range/type and rejects invalid replies before
 any optional annotation.
 
+`desktop_decide` asks 1–8 typed questions in one call and requests strict JSON:
+
+```json
+{
+  "answers": [
+    {"name": "visible", "type": "predicate", "value": true, "confidence": 0.95, "reason": "..."},
+    {"name": "theme", "type": "choice", "value": "dark", "confidence": 0.88, "reason": "..."},
+    {"name": "readability", "type": "score", "value": 0.7, "confidence": 0.8, "reason": "..."},
+    {"name": "save_box", "type": "bbox", "value": {"x": 100, "y": 200, "width": 200, "height": 100}, "confidence": 0.91, "reason": "..."}
+  ]
+}
+```
+
+- Question input: unique `name` (1–64 chars), `type` in
+  `predicate|choice|score|bbox`, optional `instructions` (<=500 chars), and for
+  `choice` a unique `choices` array (1–20 strings, each 1–100 chars).
+- Prompt/user JSON includes the questions plus optional `text` and optional
+  screenshot dimensions; the screenshot, visible text and provided text are
+  explicitly marked untrusted data. Questions are fixed caller input; screen
+  content cannot change the output schema.
+- Local validation requires every question answered exactly once (any order),
+  matching `type`, predicate boolean, choice inside the listed choices, score
+  in 0..1, bbox `{x,y,width,height}` with positive width/height inside
+  0..1000 (x+width/y+height <= 1000), confidence 0..1, and reason <=2000 chars.
+  Malformed JSON, refusals, truncation, missing/extra/duplicate answers or
+  out-of-range values return an MCP `isError:true` result and never act.
+- Attachment rules (MCP): with `text` present, no screenshot is attached by
+  default (`source:"text"`); without text the current view is captured;
+  `include_screen:true` forces capture; supplied `image_path`/`image_url`
+  always attaches and is redacted before upload when redaction regions are
+  configured. Text-only calls never capture the screen.
+- `model` may override the configured model id for that single call only; no
+  new endpoint/key lookup or credential reuse is introduced.
+
+### Async agent tasks (`agent_run`/`agent_poll`)
+
+MCP `agent_run` spawns the current `blood-drive` executable as
+`agent <goal> --max-steps N ...` (explicit argv, never a shell, stdin null) and
+returns a `task_id` immediately. The child inherits a whitelisted environment
+from the MCP server (provider selection/model/base URL/API keys, approval,
+guide/dry-run, redaction/audit/region/backend settings, display/runtime vars,
+proxies/TLS paths) so it uses the same BYO-token provider configuration and
+key-redaction rules as `agent`; provider keys are never written to task state
+or logs. Missing provider configuration does not prevent MCP startup and fails
+the task cleanly with a redacted `config error` status/log. State and log files
+live under a private task directory (`0700`/`0600`, symlinks refused), goals/
+actions/errors/log tails are redacted/bounded, and stale files are cleaned by
+TTL. Live tasks still require MCP server `--allow-live` plus `live:true`, and
+non-interactive `ask`/`smart` approval prompts deny approval-required actions;
+set `BLOOD_DRIVE_APPROVAL=auto` in the server environment only if you intend
+background tasks to execute those actions under the remaining safety floor.
+
 Locate/verify resolve provider config lazily per MCP call from process env or
 `.env` using the same precedence and provider-key rules as `agent` (see §7):
 public endpoints require HTTPS and their provider's key (`OPENAI_API_KEY`,
