@@ -1,0 +1,32 @@
+namespace blood_drive
+
+test "stop marker timestamp comparisons" {
+    assert parse_stop_timestamp("  123456789  ") == 123456789u64
+    assert parse_stop_timestamp("") == 0u64
+    assert parse_stop_timestamp("not-a-number") == 0u64
+    assert stop_is_newer(100u64, 100u64)
+    assert stop_is_newer(200u64, 100u64)
+    assert !stop_is_newer(50u64, 100u64)
+    assert !stop_is_newer(0u64, 0u64)
+}
+
+test "linux overlay backend selection" {
+    assert pick_overlay(.Linux, .Wayland, "sway", "") == "layer-shell"
+    assert pick_overlay(.Linux, .Wayland, "gnome", "") == "none"
+    assert pick_overlay(.Linux, .X11, "x11", "") == "none"
+    assert pick_overlay(.Linux, .X11, "x11", "layer-shell") == "layer-shell"
+}
+
+test "overlay daemon argv and command protocol helpers" {
+    let argv: Vec<str> = overlay_daemon_spawn_argv("helpers/bd-overlay", "/run/user/1000/overlay.sock", "0", "900")
+    assert argv.len() == 7
+    assert (argv.get_cloned(0) ?? "") == "/bin/sh"
+    assert (argv.get_cloned(1) ?? "") == "-c"
+    assert (argv.get_cloned(3) ?? "") == "helpers/bd-overlay"
+    assert (argv.get_cloned(4) ?? "") == "/run/user/1000/overlay.sock"
+    assert (argv.get_cloned(5) ?? "") == "0"
+    assert (argv.get_cloned(6) ?? "") == "900"
+    let cmd: Option<str> = overlay_command(Action.OverlayText { x: 125.0, y: 80.0, text: "a\nb".clone(), color: "amber".clone(), ttl_ms: 500u64 })
+    assert cmd == .Some("text 125 80 amber ttl=500 a\\nb\n")
+    assert overlay_command(Action.OverlayText { x: 1.0, y: 2.0, text: "x".clone(), color: "red".clone(), ttl_ms: 0u64 }) == .Some("text 1 2 red x\n")
+}

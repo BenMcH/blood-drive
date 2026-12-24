@@ -36,7 +36,7 @@ fn region_from_env() -> Option<Region> needs { std.sys.Env } {
     if text.trim().is_empty() { .None } else { parse_region(text) }
 }
 
-fn detection_driver(allow_live: bool, dry_run: bool) -> Driver needs { std.sys.Env, std.sys.Fs } {
+fn detection_driver(allow_live: bool, dry_run: bool) -> Driver needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let capture: str = env_or("BLOOD_DRIVE_CAPTURE", "")
     let input: str = env_or("BLOOD_DRIVE_INPUT", "")
     let overlay: str = env_or("BLOOD_DRIVE_OVERLAY", "")
@@ -44,7 +44,7 @@ fn detection_driver(allow_live: bool, dry_run: bool) -> Driver needs { std.sys.E
     driver_new(allow_live, guide_only, dry_run, region_from_env(), capture, input, overlay, config_summary())
 }
 
-fn cmd_doctor(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+fn cmd_doctor(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let json: bool = false
     let i: u64 = start
     while i < args.len() {
@@ -166,8 +166,9 @@ fn cmd_act_json(args: Vec<str>, start: u64, annotations_only: bool) -> u8 needs 
                 .Mark { .. } => (),
                 .Arrow { .. } => (),
                 .Draw { .. } => (),
+                .OverlayText { .. } => (),
                 .Clear => (),
-                _ => { errln("annotate accepts only mark, arrow, draw and clear"); return 2 },
+                _ => { errln("annotate accepts only mark, arrow, draw, overlay_text and clear"); return 2 },
             }
         }
     }
@@ -195,6 +196,31 @@ fn cmd_act_json(args: Vec<str>, start: u64, annotations_only: bool) -> u8 needs 
         errln("action failed: ${message}")
         return 1
     }
+    0
+}
+
+fn cmd_stop(args: Vec<str>, start: u64) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Clock } {
+    let i: u64 = start
+    while i < args.len() {
+        let a: str = args.get_cloned(i) ?? ""
+        if a == "--help" || a == "-h" {
+            outln("usage: blood-drive stop")
+            return 0
+        }
+        errln("unknown stop option: ${a}")
+        return 2
+    }
+    let failure: Option<str> = try {
+        stop_write_request()?
+        let d: Driver = detection_driver(false, true)
+        stop_cleanup(d.info)?
+        Option.None
+    } catch { ToolError { message } => Option.Some(message) }
+    if failure is .Some(message) {
+        errln("stop failed: ${message}")
+        return 1
+    }
+    outln("stop requested: overlay cleared, held input released; running agent/MCP sessions stop at next action check")
     0
 }
 
@@ -263,6 +289,7 @@ fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proce
     if cmd == "mcp" { return cmd_mcp(args, 1) }
     if cmd == "observe" || cmd == "screenshot" { return cmd_observe(args, 1) }
     if cmd == "ax" { return cmd_ax(args, 1) }
+    if cmd == "stop" { return cmd_stop(args, 1) }
     if cmd == "act" { return cmd_act_json(args, 1, false) }
     if cmd == "annotate" { return cmd_act_json(args, 1, true) }
     if cmd == "agent" {

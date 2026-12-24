@@ -11,4 +11,7 @@ CLANG="${CLANG:-clang}"
 "$CLANG" -O2 -fobjc-arc -Wall -Wextra -Wno-unused-parameter \
   -o bd-macos-overlay bd-macos-overlay.m \
   -framework Cocoa -framework ApplicationServices -framework CoreGraphics -framework Foundation
-echo "built helpers/macos/bd-macos-input and helpers/macos/bd-macos-overlay"
+"$CLANG" -O2 -fobjc-arc -Wall -Wextra -Wno-unused-parameter \
+  -o bd-macos-stop bd-macos-stop.m \
+  -framework Cocoa -framework ApplicationServices -framework CoreGraphics -framework Foundation
+echo "built helpers/macos/bd-macos-input, bd-macos-overlay and bd-macos-stop"

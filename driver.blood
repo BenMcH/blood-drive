@@ -21,13 +21,14 @@ pub struct Driver {
     pub input_override: str,
     pub overlay_override: str,
     pub provider_line: str,
+    pub session_start_ns: u64,
 }
 
 pub fn full_region(width: f64, height: f64) -> Region {
     Region { x: 0.0, y: 0.0, width, height }
 }
 
-pub fn driver_new(allow_live: bool, guide_only: bool, dry_run: bool, screen_region: Option<Region>, capture_override: str, input_override: str, overlay_override: str, provider_line: str) -> Driver needs { std.sys.Env, std.sys.Fs } {
+pub fn driver_new(allow_live: bool, guide_only: bool, dry_run: bool, screen_region: Option<Region>, capture_override: str, input_override: str, overlay_override: str, provider_line: str) -> Driver needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let info: PlatformInfo = detect_platform(capture_override.clone(), input_override.clone(), overlay_override.clone())
     Driver {
         info,
@@ -42,6 +43,7 @@ pub fn driver_new(allow_live: bool, guide_only: bool, dry_run: bool, screen_regi
         input_override: input_override.clone(),
         overlay_override: overlay_override.clone(),
         provider_line: provider_line.clone(),
+        session_start_ns: wall_ns_u64(),
     }
 }
 
@@ -71,6 +73,7 @@ pub fn Driver.ensure_view(mut d: Driver) -> () needs { std.sys.Process, std.sys.
 }
 
 pub fn Driver.apply(mut d: Driver, action: Action) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput } fails { ToolError } {
+    if d.stopped { fail tool_error("desktop session is stopped") }
     d.ensure_view()?
     backend_execute(d.info, d.view, action)?
 }
@@ -80,12 +83,17 @@ pub fn Driver.annotate(mut d: Driver, shapes: Vec<Action>) -> () needs { std.sys
     backend_annotate(d.info, d.view, shapes)?
 }
 
-pub fn Driver.stop(mut d: Driver, clear_overlay: bool) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+pub fn Driver.stop(mut d: Driver, clear_overlay: bool) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net } fails { ToolError } {
     d.stopped = true
     if clear_overlay {
         backend_stop_overlay(d.info)?
     }
+    portal_release_held()
     ()
+}
+
+pub fn Driver.stop_requested(d: Driver) -> bool needs { std.sys.Env, std.sys.Fs } {
+    stop_signal_requested(d.session_start_ns)
 }
 
 pub fn write_view(mut w: std.json.Writer, v: Region) {
@@ -158,7 +166,7 @@ priv fn fake_platform_info() -> PlatformInfo {
     }
 }
 
-priv fn driver_new_fake(allow_live: bool, guide_only: bool, dry_run: bool, screen_region: Option<Region>) -> Driver {
+priv fn driver_new_fake(allow_live: bool, guide_only: bool, dry_run: bool, screen_region: Option<Region>) -> Driver needs { std.sys.Clock } {
     Driver {
         info: fake_platform_info(),
         screen_region,
@@ -172,5 +180,6 @@ priv fn driver_new_fake(allow_live: bool, guide_only: bool, dry_run: bool, scree
         input_override: "",
         overlay_override: "",
         provider_line: "not configured",
+        session_start_ns: wall_ns_u64(),
     }
 }

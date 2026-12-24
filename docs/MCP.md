@@ -53,7 +53,7 @@ Still planned and **not registered** by this build: `agent_run`, `agent_poll`
 | --- | --- | --- |
 | `desktop_status` | MVP | Read-only status/config/permissions/capabilities; reports `ocr_available`, `ocr_backend`, `ocr_note`; no screen capture, no secrets. |
 | `desktop_observe` | MVP | Capture the active/shared desktop area or load a supplied image; optional local OCR (`include_ocr`, `ocr_lang`); returns an MCP image block plus JSON metadata and OCR boxes. |
-| `desktop_annotate` | MVP | Draw click-through annotations (`mark`, `arrow`, `draw`, `clear`) on the desktop overlay without clicking or typing. Dry-run by default; `live:true` needed to draw. |
+| `desktop_annotate` | MVP | Draw click-through annotations (`mark`, `arrow`, `draw`, on-screen text via `overlay_text`/`caption`/`say_overlay`, `clear`) on the persistent desktop overlay without clicking or typing. Annotations accumulate across calls and support per-shape `ttl_ms`/`duration_ms`; `clear` clears immediately. Dry-run by default; `live:true` needed to draw. |
 | `desktop_act` | MVP | Validate and optionally execute desktop input (`move`, `click`, `double_click`, `right_click`, `drag`, `scroll`, `type`, `key`, `wait`) in pixel coordinates for the current view. Dry-run by default (`live:false`). |
 | `desktop_stop` | MVP | Immediately cancel pending MCP calls and agent tasks, stop input dispatch, and clear overlays. |
 | `desktop_locate` | Implemented | Locate one UI target with the configured vision model; returns validated JSON with pixel bbox/center and normalized 0..1000 bbox, confidence, description, usage; optional annotation dry-run/live. Never injects input. |
@@ -113,6 +113,191 @@ Still planned and **not registered** by this build: `agent_run`, `agent_poll`
   verdicts and invalid confidence values; no desktop action or annotation runs
   on invalid output.
 
+### Shared JSON Schema `$defs`
+
+Expand these into each `inputSchema` that references them (or bundle them
+before returning `tools/list`); MCP clients should receive self-contained
+schemas.
+
+```json
+{
+  "$defs": {
+    "monitor": { "type": ["string", "integer"], "default": "primary", "description": "Monitor id (e.g. \"primary\", \"DP-1\") or index." },
+    "pixel": { "type": "integer", "minimum": 0, "maximum": 16384 },
+    "button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left" },
+    "modifier": { "type": "string", "enum": ["shift", "ctrl", "alt", "meta", "primary"] },
+    "modifiers": { "type": "array", "maxItems": 4, "uniqueItems": true, "items": { "$ref": "#/$defs/modifier" } },
+    "color": { "type": "string", "enum": ["blue", "red", "green", "amber", "white", "black"], "default": "blue" },
+    "key": {
+      "type": "string",
+      "enum": [
+        "enter", "tab", "space", "escape", "backspace", "delete",
+        "left", "right", "up", "down", "home", "end", "pageup", "pagedown",
+        "shift+enter", "shift+tab",
+        "primary+a", "primary+c", "primary+v", "primary+x", "primary+z",
+        "primary+shift+z", "primary+f", "primary+s", "primary+k", "primary+l",
+        "primary+t", "primary+n", "primary+w", "primary+tab", "primary+shift+tab",
+        "alt+tab"
+      ]
+    },
+    "imageInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "image_path": { "type": "string", "description": "Regular non-symlink local image (.png/.jpg/.jpeg/.webp, <=10 MiB)." },
+        "image_url": { "type": "string", "description": "data:image/(png|jpeg|webp);base64,... <=10 MiB." }
+      },
+      "not": { "required": ["image_path", "image_url"] }
+    },
+    "pixelAction": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false, "required": ["name", "x", "y"],
+          "properties": {
+            "name": { "const": "move" },
+            "x": { "$ref": "#/$defs/pixel" }, "y": { "$ref": "#/$defs/pixel" },
+            "duration_ms": { "type": "integer", "minimum": 0, "maximum": 2000 }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["name", "x", "y"],
+          "properties": {
+            "name": { "const": "click" },
+            "x": { "$ref": "#/$defs/pixel" }, "y": { "$ref": "#/$defs/pixel" },
+            "button": { "$ref": "#/$defs/button" },
+            "count": { "type": "integer", "minimum": 1, "maximum": 3 },
+            "modifiers": { "$ref": "#/$defs/modifiers" },
+            "note": { "type": "string", "maxLength": 160 }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["name", "x", "y"],
+          "properties": {
+            "name": { "const": "double_click" },
+            "x": { "$ref": "#/$defs/pixel" }, "y": { "$ref": "#/$defs/pixel" },
+            "button": { "$ref": "#/$defs/button" },
+            "modifiers": { "$ref": "#/$defs/modifiers" },
+            "note": { "type": "string", "maxLength": 160 }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["name", "x", "y"],
+          "properties": {
+            "name": { "const": "right_click" },
+            "x": { "$ref": "#/$defs/pixel" }, "y": { "$ref": "#/$defs/pixel" },
+            "modifiers": { "$ref": "#/$defs/modifiers" },
+            "note": { "type": "string", "maxLength": 160 }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["name", "x", "y", "x2", "y2"],
+          "properties": {
+            "name": { "const": "drag" },
+            "x": { "$ref": "#/$defs/pixel" }, "y": { "$ref": "#/$defs/pixel" },
+            "x2": { "$ref": "#/$defs/pixel" }, "y2": { "$ref": "#/$defs/pixel" },
+            "button": { "$ref": "#/$defs/button" },
+            "duration_ms": { "type": "integer", "minimum": 50, "maximum": 3000 },
+            "modifiers": { "$ref": "#/$defs/modifiers" },
+            "note": { "type": "string", "maxLength": 160 }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["name"],
+          "properties": {
+            "name": { "const": "scroll" },
+            "x": { "$ref": "#/$defs/pixel" }, "y": { "$ref": "#/$defs/pixel" },
+            "dx": { "type": "integer", "minimum": -3000, "maximum": 3000 },
+            "dy": { "type": "integer", "minimum": -3000, "maximum": 3000 },
+            "modifiers": { "$ref": "#/$defs/modifiers" },
+            "note": { "type": "string", "maxLength": 160 }
+          },
+          "anyOf": [
+            { "required": ["dx"], "properties": { "dx": { "not": { "const": 0 } } } },
+            { "required": ["dy"], "properties": { "dy": { "not": { "const": 0 } } } }
+          ]
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["name", "text"],
+          "properties": {
+            "name": { "const": "type" },
+            "text": { "type": "string", "minLength": 1, "maxLength": 2000 },
+            "replace": { "type": "boolean", "default": false },
+            "note": { "type": "string", "maxLength": 160 }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["name", "key"],
+          "properties": {
+            "name": { "const": "key" },
+            "key": { "$ref": "#/$defs/key" },
+            "note": { "type": "string", "maxLength": 160 }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["name", "ms"],
+          "properties": {
+            "name": { "const": "wait" },
+            "ms": { "type": "integer", "minimum": 50, "maximum": 3000 }
+          }
+        }
+      ]
+    },
+    "annotationAction": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false, "required": ["name", "x", "y"],
+          "properties": {
+            "name": { "const": "mark" },
+            "x": { "$ref": "#/$defs/pixel" }, "y": { "$ref": "#/$defs/pixel" },
+            "width": { "type": "integer", "minimum": 4, "maximum": 4096 },
+            "height": { "type": "integer", "minimum": 4, "maximum": 4096 },
+            "shape": { "type": "string", "enum": ["circle", "box", "label"], "default": "circle" },
+            "color": { "$ref": "#/$defs/color" },
+            "label": { "type": "string", "maxLength": 100 }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["name", "x", "y", "x2", "y2"],
+          "properties": {
+            "name": { "const": "arrow" },
+            "x": { "$ref": "#/$defs/pixel" }, "y": { "$ref": "#/$defs/pixel" },
+            "x2": { "$ref": "#/$defs/pixel" }, "y2": { "$ref": "#/$defs/pixel" },
+            "color": { "$ref": "#/$defs/color" },
+            "label": { "type": "string", "maxLength": 100 }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["name", "points"],
+          "properties": {
+            "name": { "const": "draw" },
+            "points": {
+              "type": "array", "minItems": 2, "maxItems": 100,
+              "items": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "$ref": "#/$defs/pixel" } }
+            },
+            "color": { "$ref": "#/$defs/color" },
+            "label": { "type": "string", "maxLength": 100 }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["name", "x", "y", "text"],
+          "properties": {
+            "name": { "enum": ["overlay_text", "caption", "say_overlay", "text_overlay", "overlay_caption"] },
+            "x": { "$ref": "#/$defs/pixel" }, "y": { "$ref": "#/$defs/pixel" },
+            "text": { "type": "string", "minLength": 1, "maxLength": 1000, "description": "On-screen caption; \\n renders multiple lines." },
+            "color": { "$ref": "#/$defs/color" },
+            "ttl_ms": { "type": "integer", "minimum": 0, "maximum": 600000, "description": "Optional per-caption TTL (aliases: duration_ms, ttl); 0 uses daemon default." }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["name"],
+          "properties": { "name": { "const": "clear" } }
+        }
+      ]
+    }
+  }
+}
+```
+
 ### Tool schemas (exact `tools/list` payload entries)
 
 ```json
@@ -161,7 +346,7 @@ Still planned and **not registered** by this build: `agent_run`, `agent_poll`
   },
   {
     "name": "desktop_annotate",
-    "description": "Draw click-through annotations (mark, arrow, draw, clear) on the desktop overlay in pixel coordinates for the current view. Does not click, type or scroll. Dry-run by default; set live:true to draw (requires the server live opt-in).",
+    "description": "Validate annotations (mark, arrow, draw, overlay_text/caption/say_overlay, clear) on the persistent monitor overlay in pixel coordinates. Annotations accumulate across calls and expire via optional ttl_ms/duration_ms or clear. Does not click, type, scroll, or expand screen sharing. Dry-run by default; set live:true to draw on the active overlay. Rejects actuating actions.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -347,6 +532,9 @@ Still planned and **not registered** by this build: `agent_run`, `agent_poll`
 
 ### Result shapes (JSON text blocks unless noted)
 
+- `desktop_annotate`: `{"status":"drawing"}` on live draw; dry-run returns
+  `{"mode":"dry-run","executed":false,"actions":"...","note":"..."}`;
+  annotations accumulate on the persistent overlay daemon until `clear`/TTL.
 - `desktop_status`: status JSON including `ocr_available`, `ocr_backend`
   (`"tesseract"` or `"none"`), and `ocr_note` when unavailable; provider line
   is redacted.
@@ -501,13 +689,17 @@ blood-drive response:
   terminal actions, multiline typing, dangerous keys, protected regions,
   stale targets). The model/MCP cannot approve its own action; `live` is only
   an opt-in request, not approval.
-- **Guide-only**: only annotations (`mark`, `arrow`, `draw`, `clear`) and
-  wait/status/observe are allowed; any input action is rejected before
-  dispatch.
+- **Guide-only**: only annotations (`mark`, `arrow`, `draw`,
+  `overlay_text`/`caption`, `clear`) and wait/status/observe are allowed; any
+  input action is rejected before dispatch.
 - **User priority / stop**: pointer/keyboard takeover cancels pending input
-  and invalidates approvals; `desktop_stop` and MCP cancellation are immediate;
-  held buttons/keys are released on stop; never replay cancelled actions after
-  reconnect.
+  and invalidates approvals; `desktop_stop` clears the overlay and closes held
+  portal input immediately (and shuts the overlay daemon down); the out-of-band
+  `blood-drive stop` command writes a session stop marker polled by agent/MCP
+  handlers (which return `isError:true` / `stopped by emergency stop` for
+  subsequent live tools). See `docs/OVERLAYS.md` for compositor/X11/macOS
+  emergency-stop setup and cooperative-polling limits; never replay cancelled
+  actions after reconnect.
 - **Capture scope**: never capture outside the user-shared region; never
   silently expand to full screen; report `scope` in `desktop_observe`. Do not
   capture while the overlay is feeding back (hide overlay or exclude it).

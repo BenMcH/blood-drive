@@ -48,7 +48,8 @@ sh helpers/macos/build-helper.sh
 This builds:
 
 - `helpers/macos/bd-macos-input` — CoreGraphics input + Accessibility dump
-- `helpers/macos/bd-macos-overlay` — AppKit click-through overlay
+- `helpers/macos/bd-macos-overlay` — AppKit persistent click-through overlay daemon
+- `helpers/macos/bd-macos-stop` — optional CGEventTap double-Esc emergency-stop helper
 
 The default paths are relative to the current working directory
 (`helpers/macos/...`). Override them with:
@@ -56,8 +57,11 @@ The default paths are relative to the current working directory
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `BLOOD_DRIVE_MACOS_HELPER` | `helpers/macos/bd-macos-input` | input / AX helper |
-| `BLOOD_DRIVE_MACOS_OVERLAY_HELPER` | `helpers/macos/bd-macos-overlay` | overlay helper |
-| `BLOOD_DRIVE_OVERLAY_LINGER_MS` | `4000` | how long annotations stay visible |
+| `BLOOD_DRIVE_MACOS_OVERLAY_HELPER` | `helpers/macos/bd-macos-overlay` | overlay daemon helper |
+| `BLOOD_DRIVE_OVERLAY_SOCKET` | `$XDG_RUNTIME_DIR/blood-drive-overlay.sock` (fallback `$TMPDIR/blood-drive-$USER/overlay.sock`) | overlay daemon control socket |
+| `BLOOD_DRIVE_OVERLAY_TTL_MS` | `0` (no expiry) | default per-shape TTL; `BLOOD_DRIVE_OVERLAY_LINGER_MS` is a legacy alias |
+| `BLOOD_DRIVE_OVERLAY_IDLE_SECONDS` | `900` | idle shutdown for the daemon (`0` disables) |
+| `BLOOD_DRIVE_STOP_FILE` | `$XDG_RUNTIME_DIR/blood-drive-stop` | emergency stop marker |
 
 If a helper is missing, input/overlay/AX calls fail with a clear error naming
 the expected path, the build script and the override variable.
@@ -118,37 +122,55 @@ The helper checks Accessibility trust before posting events and returns exit
 code `3` with a message pointing at **System Settings → Privacy & Security →
 Accessibility** when untrusted.
 
-## Overlay annotations
+## Overlay annotations and persistent daemon
 
-`macos-overlay` accepts the same command format as the Wayland helper
-`helpers/bd-overlay.c`:
+`macos-overlay` uses the same newline-delimited command protocol and socket
+client as the Linux layer-shell daemon (`helpers/bd-overlay.c`). Blood
+auto-starts `bd-macos-overlay --daemon --socket PATH [--ttl-ms N]
+[--idle-seconds N]` with a minimal environment on first annotation and then
+sends newline-delimited text commands over the Unix socket:
 
 ```text
-mark <x> <y> <color> [label]
-arrow <x1> <y1> <x2> <y2> [color]
-draw <color> <x1> <y> <x2> <y> ...
+mark <x> <y> <color> [ttl=<ms>] [label]
+arrow <x1> <y1> <x2> <y2> [color] [ttl=<ms>]
+draw <color> [ttl=<ms>] <x1> <y> ...
+text <x> <y> <color> [ttl=<ms>] <body with \n escapes>
+ttl <ms>
 clear
+quit | shutdown
 ```
 
-Coordinates are normalized `0..1000` over the overlay bounds, matching the
-Linux overlay. Blood writes the commands to a temp file and spawns the helper
-detached:
-
-```sh
-sh -c '"$0" --linger-ms "$1" --file "$2" >/dev/null 2>&1 &' \
-  <helper> <linger_ms> <cmd_file>
-```
+Coordinates are normalized `0..1000` over the overlay bounds (Blood converts
+MCP/CLI pixel coordinates at the boundary). Annotations accumulate across
+calls; optional TTLs expire them; `clear` clears immediately; `quit`/stop shuts
+the daemon down. The socket is mode `0600` in a `0700` directory, with stale
+socket cleanup and an idle timeout (default 900 s). See
+[`OVERLAYS.md`](OVERLAYS.md) for the full protocol and lifetime rules.
 
 The helper creates a borderless, transparent, non-activating `NSWindow` that
 ignores mouse events (`ignoresMouseEvents = YES`, `canBecomeKeyWindow = NO`,
-`NSWindowCollectionBehaviorCanJoinAllSpaces | Stationary |
-FullScreenAuxiliary | IgnoresCycle`) spanning the union of all screens, with
-`NSScreenSaverWindowLevel`, and draws marks/arrows/draw paths with AppKit /
-CoreGraphics. `clear` and `backend_stop_overlay` kill the helper with
-`pkill -x bd-macos-overlay`. Note that overlay coordinates are relative to the
-full screen union (the same limitation as the Linux helper when a capture
-region is set).
+`canBecomeMainWindow = NO`, `NSWindowCollectionBehaviorCanJoinAllSpaces |
+Stationary | FullScreenAuxiliary | IgnoresCycle`) spanning the union of all
+screens, with `NSScreenSaverWindowLevel`. Marks/arrows/draw paths and
+multi-line text captions are rendered with AppKit/CoreGraphics. `clear` and
+`backend_stop_overlay` clear shapes and shut the daemon down through the socket.
+One-shot compatibility flags (`--linger-ms`, `--file`, `--cmd`) remain for
+tests. Overlay coordinates are relative to the full screen union (the same
+limitation as the Linux helper when a capture region is set).
 
+### Emergency stop on macOS
+
+`helpers/macos/bd-macos-stop` is an optional global `CGEventTap` helper (built
+by `build-helper.sh`) that watches Escape keyDown: two presses within 1000 ms
+run `<blood-drive> stop` (or `--bin PATH`). It requires Accessibility
+permission (and may also prompt for Input Monitoring); grant it to the
+terminal/app and relaunch. If not trusted it exits code `3` with the settings
+path. `blood-drive stop` itself works from a terminal/Shortcuts hotkey and
+signals running agent/MCP processes through the per-session stop marker,
+clearing the overlay and releasing held portal/input state. This helper is
+**not compiled or verified on real macOS hardware here**.
+
+## Accessibility tree (best effort)
 ## Accessibility tree (best effort)
 
 `bd-macos-input ax [max_depth]` dumps the frontmost application's
@@ -174,7 +196,8 @@ on a Mac.
 | Full-screen / region PNG capture via `screencapture` | implemented, unverified on macOS |
 | Mouse move, click, double click, right/middle, drag, scroll | implemented, unverified on macOS |
 | Unicode typing and key/chord shortcuts | implemented, unverified on macOS |
-| Click-through always-on-top annotation overlay | implemented, unverified on macOS |
+| Persistent click-through always-on-top annotation overlay daemon (text/TTL/socket) | implemented, unverified on macOS |
+| Optional global double-Esc emergency-stop helper (CGEventTap) | implemented, unverified on macOS (Accessibility required) |
 | Bounded Accessibility tree JSON dump | implemented, unverified on macOS |
 | ScreenCaptureKit continuous/bundled capture | planned |
 | Multi-display full-desktop capture as one image | planned |
@@ -200,23 +223,26 @@ BLOOD_CPU=generic blood build --release -o blood-drive
 
 Verified on the Linux test host (not macOS):
 
-- `BLOOD_CPU=generic blood check`, `blood test` (31 tests, including the new
-  pure macOS tests in `macos_tests.blood`), `blood lint` (0 findings).
+- `BLOOD_CPU=generic blood check`, `blood test` (41 tests, including the pure
+  macOS tests in `macos_tests.blood`), `blood lint` (0 findings).
 - `BLOOD_CPU=generic blood build --release -o blood-drive` and
   `scripts/e2e_fake_agent.sh` (fake backend).
 - Pure macOS tests cover: backend selection, `screencapture` argv/region
   construction and permission-message text, normalized→global pixel mapping and
-  helper argv for each input action, overlay command formatting and detached
-  spawn argv, and AX depth clamping.
+  helper argv for each input action, shared overlay command formatting
+  (including overlay_text/ttl), daemon spawn argv, and AX depth clamping.
 
 **Not verified** (no macOS host or macOS SDK in this environment):
 
-- Compiling/linking `bd-macos-input.m` and `bd-macos-overlay.m` with clang.
+- Compiling/linking `bd-macos-input.m`, `bd-macos-overlay.m` and
+  `bd-macos-stop.m` with clang.
 - `screencapture` exit codes/PNG output/permission behaviour on macOS.
 - `CGEvent` posting, click state/double-click, drag interpolation, scroll sign
   convention, Unicode typing and keycode table on real apps.
-- AppKit overlay visibility across Spaces/full-screen apps, click-through
-  behaviour, text rendering and pixel alignment.
+- AppKit overlay daemon visibility across Spaces/full-screen apps,
+  click-through behaviour, Unix socket control, TTL expiry, text rendering and
+  pixel alignment.
+- CGEventTap emergency-stop permissions and double-Esc behaviour.
 - Accessibility trust checks and the `ax` JSON tree on a real app.
 
 The macOS helpers must be built and exercised on a real Mac before these paths

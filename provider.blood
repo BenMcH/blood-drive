@@ -41,7 +41,7 @@ Allowed actions (integer coordinates x,y are normalized 0..1000 across the attac
 - {"name":"type","text":"hello"}
 - {"name":"key","key":"ctrl+l"}   (chord joined with +; modifiers: ctrl, shift, alt, meta; keys: enter, tab, esc, backspace, delete, up, down, left, right, home, end, pageup, pagedown, f1..f12, or a single character)
 - {"name":"wait","ms":400}   (200..3000)
-- {"name":"mark","x":500,"y":300,"label":"target"} / {"name":"arrow","x":100,"y":100,"x2":500,"y2":300} / {"name":"clear"}   (annotations only, never input)
+- {"name":"mark","x":500,"y":300,"label":"target"} / {"name":"arrow","x":100,"y":100,"x2":500,"y2":300} / {"name":"overlay_text","x":80,"y":80,"text":"step 1: open Settings","ttl_ms":4000,"color":"blue"} / {"name":"clear"}   (annotations only, never input; overlay_text supports \\n for multi-line captions and optional ttl_ms)
 - {"name":"done","text":"what you did or why you stopped"}   (must be the last action; use only when the goal is visibly accomplished or genuinely blocked)
 - {"name":"ask","question":"..."}   (alone, no other actions; use when the goal is ambiguous)
 

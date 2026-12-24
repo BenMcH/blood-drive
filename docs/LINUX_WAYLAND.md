@@ -532,6 +532,8 @@ Minimal client flow:
   **annotating the captured frame** (compositing marks/arrows on a copy of the screenshot returned
   to the model/UI, or a normal toplevel window the user opens) and mark overlay capability false.
   A GNOME Shell extension is out of scope for a small helper.
+- Current implementation and protocol: see [`OVERLAYS.md`](OVERLAYS.md)
+  (persistent layer-shell daemon, text annotations/TTL, emergency stop).
 - Recommended implementation: a single C helper `helpers/bd-overlay.c` supporting Wayland
   layer-shell (primary) and X11 override-redirect (second build path or runtime branch based on
   `WAYLAND_DISPLAY`):

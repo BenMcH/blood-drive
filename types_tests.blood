@@ -116,3 +116,73 @@ test "dangerous keys are flagged" {
     assert is_destructive_key("alt+f4")
     assert !is_destructive_key("ctrl+c")
 }
+
+test "parses overlay text captions and aliases" {
+    let v: std.json.Value = std.json.Value.parse(r#"{"name":"overlay_text","x":120,"y":80,"text":"step 1\nopen settings","color":"amber","ttl_ms":2500}"#) ?? .Null
+    let a: Action = parse_action(v) ?? Action.Wait { ms: 0 }
+    match a {
+        .OverlayText { x, y, text, color, ttl_ms } => {
+            assert x == 120.0
+            assert y == 80.0
+            assert text == "step 1\nopen settings"
+            assert color == "amber"
+            assert ttl_ms == 2500u64
+        },
+        _ => assert false,
+    }
+    let alias: std.json.Value = std.json.Value.parse(r#"{"name":"caption","x":10,"y":20,"body":"hello","duration_ms":900}"#) ?? .Null
+    let b: Action = parse_action(alias) ?? Action.Wait { ms: 0 }
+    match b {
+        .OverlayText { text, color, ttl_ms, .. } => {
+            assert text == "hello"
+            assert color == "blue"
+            assert ttl_ms == 900u64
+        },
+        _ => assert false,
+    }
+    let say: std.json.Value = std.json.Value.parse(r#"{"name":"say_overlay","x":1,"y":2,"label":"lbl","ttl":300}"#) ?? .Null
+    let c: Action = parse_action(say) ?? Action.Wait { ms: 0 }
+    match c {
+        .OverlayText { text, ttl_ms, .. } => {
+            assert text == "lbl"
+            assert ttl_ms == 300u64
+        },
+        _ => assert false,
+    }
+    assert !is_input_action(c.clone())
+    assert describe_action(c).contains("overlay_text")
+}
+
+test "encodes overlay text and keeps pixel conversion" {
+    let a: Action = Action.OverlayText { x: 500.0, y: 250.0, text: "hi".clone(), color: "red".clone(), ttl_ms: 1000u64 }
+    let encoded: str = actions_to_json([a.clone()])
+    let val: std.json.Value = std.json.Value.parse(encoded) ?? .Null
+    let back: Vec<Action> = parse_actions(val) ?? []
+    assert back.len() == 1
+    match (back.get_cloned(0) ?? Action.Clear) {
+        .OverlayText { text, color, ttl_ms, x, y } => {
+            assert text == "hi"
+            assert color == "red"
+            assert ttl_ms == 1000u64
+            assert x == 500.0 && y == 250.0
+        },
+        _ => assert false,
+    }
+    let view: Region = Region { x: 0.0, y: 0.0, width: 1001.0, height: 501.0 }
+    let px: Action = action_to_pixels(a.clone(), view)
+    match px {
+        .OverlayText { x, y, .. } => {
+            assert x == 500.0
+            assert y == 125.0
+        },
+        _ => assert false,
+    }
+    let norm: Action = action_from_pixels(px, view)
+    match norm {
+        .OverlayText { x, y, .. } => {
+            assert x == 500.0
+            assert y == 250.0
+        },
+        _ => assert false,
+    }
+}

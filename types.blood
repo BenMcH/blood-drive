@@ -34,6 +34,7 @@ pub enum Action {
     Mark { x: f64, y: f64, label: str, color: str },
     Arrow { x: f64, y: f64, x2: f64, y2: f64 },
     Draw { points: Vec<(f64, f64)>, color: str },
+    OverlayText { x: f64, y: f64, text: str, color: str, ttl_ms: u64 },
     Clear,
     Done { text: str },
     Ask { text: str },
@@ -226,6 +227,16 @@ pub fn parse_action(v: std.json.Value) -> Action fails { BadInput } {
     } else if name == "draw" {
         let pts: Vec<(f64, f64)> = parse_points(v)?
         Action.Draw { points: pts, color: opt_str(v, "color", "blue") }
+    } else if name == "overlay_text" || name == "text_overlay" || name == "overlay_caption" || name == "caption" || name == "say_overlay" {
+        let body: str = if get_str(v, "text") is .Some(t) { t } else if get_str(v, "body") is .Some(t) { t } else if get_str(v, "label") is .Some(t) { t } else { fail BadInput { message: "overlay_text needs text, body or label" } }
+        let ttl: u64 = if get_num(v, "ttl_ms") is .Some(n) && n >= 0.0 {
+            n.to_u64()
+        } else if get_num(v, "duration_ms") is .Some(n) && n >= 0.0 {
+            n.to_u64()
+        } else {
+            opt_count(v, "ttl", 0)
+        }
+        Action.OverlayText { x: req_num(v, "x")?, y: req_num(v, "y")?, text: body, color: opt_str(v, "color", "blue"), ttl_ms: ttl }
     } else if name == "clear" {
         Action.Clear
     } else if name == "done" || name == "finish" {
@@ -286,6 +297,7 @@ pub fn is_input_action(a: Action) -> bool {
         .Mark { .. } => false,
         .Arrow { .. } => false,
         .Draw { .. } => false,
+        .OverlayText { .. } => false,
         .Clear => false,
         .Done { .. } => false,
         .Ask { .. } => false,
@@ -317,6 +329,7 @@ pub fn describe_action(a: Action) -> str {
         .Mark { x, y, label, .. } => if label.is_empty() { "mark(${x.to_u64()},${y.to_u64()})" } else { "mark(${x.to_u64()},${y.to_u64()} \"${short_text(label, 30)}\")" },
         .Arrow { x, y, x2, y2 } => "arrow(${x.to_u64()},${y.to_u64()} -> ${x2.to_u64()},${y2.to_u64()})",
         .Draw { points, .. } => "draw(${points.len()} points)",
+        .OverlayText { text, .. } => "overlay_text(\"${short_text(text, 60)}\")",
         .Clear => "clear",
         .Done { text } => if text.is_empty() { "done" } else { "done(\"${short_text(text, 80)}\")" },
         .Ask { text } => "ask(\"${short_text(text, 80)}\")",
@@ -409,6 +422,16 @@ pub fn write_action(mut w: std.json.Writer, a: Action) {
             w.field_str("color", color)
             w.end_object()
         },
+        .OverlayText { x, y, text, color, ttl_ms } => {
+            w.begin_object()
+            w.field_str("name", "overlay_text")
+            w.field_f64("x", x)
+            w.field_f64("y", y)
+            w.field_str("text", text)
+            w.field_str("color", color)
+            w.field_u64("ttl_ms", ttl_ms)
+            w.end_object()
+        },
         .Clear => {
             w.begin_object()
             w.field_str("name", "clear")
@@ -485,6 +508,13 @@ pub fn action_from_pixels(a: Action, view: Region) -> Action {
             }
             Action.Draw { points: out, color: color.clone() }
         },
+        .OverlayText { x, y, text, color, ttl_ms } => Action.OverlayText {
+            x: px_to_norm(x, view.width),
+            y: px_to_norm(y, view.height),
+            text: text.clone(),
+            color: color.clone(),
+            ttl_ms,
+        },
         .TypeText { text } => Action.TypeText { text: text.clone() },
         .Key { combo } => Action.Key { combo: combo.clone() },
         .Wait { ms } => Action.Wait { ms },
@@ -540,6 +570,10 @@ pub fn action_to_pixels(a: Action, view: Region) -> Action {
                 out.push(g)
             }
             Action.Draw { points: out, color: color.clone() }
+        },
+        .OverlayText { x, y, text, color, ttl_ms } => {
+            let g: (f64, f64) = view_to_global_px(view, x, y)
+            Action.OverlayText { x: g.0, y: g.1, text: text.clone(), color: color.clone(), ttl_ms }
         },
         .TypeText { text } => Action.TypeText { text: text.clone() },
         .Key { combo } => Action.Key { combo: combo.clone() },

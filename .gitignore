@@ -3,8 +3,10 @@ build/
 target/
 /blood-drive
 helpers/bd-overlay
+helpers/bd-x11-stop
 helpers/macos/bd-macos-input
 helpers/macos/bd-macos-overlay
+helpers/macos/bd-macos-stop
 *.dSYM/
 helpers/generated/
 helpers/__pycache__/

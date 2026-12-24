@@ -36,6 +36,19 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(raw)
         except Exception:
             body = {}
+        if MODE == "wait":
+            if auth != "Bearer test-key" or not self.path.endswith("/v1/chat/completions"):
+                self.send_json(400, {"error": {"message": "mock protocol check failed"}})
+                return
+            content = json.dumps({"summary": "waiting", "actions": [{"name": "wait", "ms": 3000}]})
+            resp = {
+                "id": "mock-wait",
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+            }
+            self.send_json(200, resp)
+            return
         ok = auth == "Bearer test-key"
         if MODE == "chat":
             messages = body.get("messages", [])

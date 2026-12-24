@@ -53,14 +53,14 @@ pub fn backend_execute(info: PlatformInfo, view: Region, action: Action) -> () n
     linux_execute(name, info, view, action)?
 }
 
-pub fn backend_annotate(info: PlatformInfo, view: Region, actions: Vec<Action>) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
+pub fn backend_annotate(info: PlatformInfo, view: Region, actions: Vec<Action>) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { ToolError } {
     let name: str = info.overlay_backend.clone()
     if name == "fake" { return () }
     if name == "none" || name == "unsupported" {
         if info.kind == .Windows {
             fail tool_error("no supported Windows overlay backend (PowerShell + WPF click-through overlay helper required)")
         }
-        fail tool_error("no overlay backend for this compositor (Wayland overlay needs layer-shell on KDE/sway/Hyprland; GNOME is not supported)")
+        fail tool_error("no overlay backend for this compositor (Wayland overlay needs layer-shell on KDE/sway/Hyprland; native X11 and GNOME overlays are not supported, use frame annotation/guide-only)")
     }
     if info.kind == .Windows || name == "windows-overlay" {
         return windows_annotate(name, view, actions)?
@@ -71,7 +71,7 @@ pub fn backend_annotate(info: PlatformInfo, view: Region, actions: Vec<Action>) 
     linux_annotate(name, view, actions)?
 }
 
-pub fn backend_stop_overlay(info: PlatformInfo) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+pub fn backend_stop_overlay(info: PlatformInfo) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net } fails { ToolError } {
     if info.overlay_backend == "fake" || info.overlay_backend == "none" { return () }
     if info.kind == .Windows || info.overlay_backend == "windows-overlay" {
         windows_overlay_clear()

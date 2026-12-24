@@ -1,0 +1,76 @@
+namespace blood_drive
+
+// Emergency stop / takeover signal. `blood-drive stop` writes a per-session
+// monotonic wall-clock timestamp to a flag file; agent loops and MCP handlers
+// poll it before/between actions and clear the overlay + release held input.
+
+pub fn wall_ns_u64() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.time.wall_ns()
+    if ns <= 0i64 { 0u64 } else { ns.to_u64() }
+}
+
+fn stop_fallback_dir() -> str needs { std.sys.Env } {
+    let tmp_raw: str = (std.sys.Env.var("TMPDIR") ?? "/tmp").trim().clone()
+    let tmp: str = if tmp_raw.len() > 1 && tmp_raw.ends_with("/") { tmp_raw[0..tmp_raw.len() - 1].clone() } else { tmp_raw }
+    let base: str = if tmp.is_empty() { "/tmp".clone() } else { tmp }
+    let user: str = (std.sys.Env.var("USER") ?? "user").trim()
+    "${base}/blood-drive-${user}"
+}
+
+pub fn stop_flag_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_DRIVE_STOP_FILE") is .Some(v) && !v.trim().is_empty() {
+        return v.trim().clone()
+    }
+    let runtime: str = (std.sys.Env.var("XDG_RUNTIME_DIR") ?? "").trim()
+    if !runtime.is_empty() { return "${runtime}/blood-drive-stop" }
+    "${stop_fallback_dir()}/stop"
+}
+
+pub fn parse_stop_timestamp(text: str) -> u64 {
+    let t: str = text.trim().clone()
+    if t.is_empty() { return 0u64 }
+    try { std.num.parse_u64(t)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+}
+
+/// True when a stop request at `ts` was issued at/after a session started.
+pub fn stop_is_newer(ts: u64, session_start_ns: u64) -> bool {
+    ts > 0u64 && ts >= session_start_ns
+}
+
+/// Write the stop request marker (called by `blood-drive stop` and tests).
+pub fn stop_write_request() needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { ToolError } {
+    let path: str = stop_flag_path()
+    if path.is_empty() { fail tool_error("cannot resolve stop marker path (set XDG_RUNTIME_DIR or BLOOD_DRIVE_STOP_FILE)") }
+    let runtime: str = (std.sys.Env.var("XDG_RUNTIME_DIR") ?? "").trim()
+    if runtime.is_empty() {
+        let dir: str = stop_fallback_dir()
+        let created: bool = try { std.sys.Fs.create_dir(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+        let _ = created
+    }
+    let ts: u64 = wall_ns_u64()
+    try { std.sys.write_text(path, "${ts}")? } catch { std.sys.IoError { .. } => fail tool_error("could not write stop marker ${path}") }
+}
+
+pub fn stop_signal_requested(session_start_ns: u64) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path: str = stop_flag_path()
+    if path.is_empty() { return false }
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return false }
+    let text: str = try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => return false }
+    stop_is_newer(parse_stop_timestamp(text), session_start_ns)
+}
+
+/// Best-effort portal close to release any held pointer/key state.
+pub fn portal_release_held() needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
+    let sock: str = portal_socket_path()
+    if sock.is_empty() { return () }
+    if portal_send_once(sock, "{\"cmd\":\"close\"}\n") is .Some(resp) {
+        let _ = resp
+    }
+    ()
+}
+
+/// Stop cleanup: clear/shut down overlay and release any held portal input.
+pub fn stop_cleanup(info: PlatformInfo) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net } fails { ToolError } {
+    backend_stop_overlay(info)?
+    portal_release_held()
+}

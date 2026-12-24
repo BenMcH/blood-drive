@@ -114,6 +114,8 @@ test "overlay commands are formed from annotations" {
     assert overlay_command(Action.Arrow { x: 10.0, y: 20.0, x2: 30.0, y2: 40.0 }) == .Some("arrow 10 20 30 40 blue\n")
     let pts: Vec<(f64, f64)> = [(1.0, 2.0), (3.0, 4.0)]
     assert overlay_command(Action.Draw { points: pts, color: "red".clone() }) == .Some("draw red 1 2 3 4\n")
+    assert overlay_command(Action.OverlayText { x: 80.0, y: 90.0, text: "a\nb\\c".clone(), color: "green".clone(), ttl_ms: 0u64 }) == .Some("text 80 90 green a\\nb\\\\c\n")
+    assert overlay_command(Action.OverlayText { x: 80.0, y: 90.0, text: "hi".clone(), color: "white".clone(), ttl_ms: 1500u64 }) == .Some("text 80 90 white ttl=1500 hi\n")
     assert overlay_command(Action.Clear) == .Some("clear\n")
     assert overlay_command(Action.Wait { ms: 10 }) is .None
 }

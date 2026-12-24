@@ -1,0 +1,214 @@
+namespace blood_drive
+
+// Persistent click-through overlay daemon client + shared annotation command
+// formatting (Wayland layer-shell and macOS AppKit helpers speak the same
+// newline-delimited text protocol over a Unix socket).
+
+fn overlay_env_push(mut out: Vec<str>, name: str, fallback: str) needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) {
+        if !v.is_empty() {
+            out.push("${name}=${v}")
+        } else if !fallback.is_empty() {
+            out.push("${name}=${fallback}")
+        }
+    } else if !fallback.is_empty() {
+        out.push("${name}=${fallback}")
+    }
+}
+
+/// Explicit minimal environment for the overlay daemon. Provider keys and
+/// other parent variables are deliberately omitted.
+pub fn overlay_env_entries() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    overlay_env_push(mut out, "PATH", "/usr/local/bin:/usr/bin:/bin")
+    overlay_env_push(mut out, "HOME", "")
+    overlay_env_push(mut out, "USER", "")
+    overlay_env_push(mut out, "LOGNAME", "")
+    overlay_env_push(mut out, "TMPDIR", "")
+    overlay_env_push(mut out, "XDG_RUNTIME_DIR", "")
+    overlay_env_push(mut out, "WAYLAND_DISPLAY", "")
+    overlay_env_push(mut out, "DISPLAY", "")
+    overlay_env_push(mut out, "XDG_CURRENT_DESKTOP", "")
+    overlay_env_push(mut out, "XDG_SESSION_TYPE", "")
+    overlay_env_push(mut out, "LANG", "")
+    out
+}
+
+fn overlay_strip_slash(path: str) -> str {
+    let p: str = path.trim().clone()
+    if p.len() > 1 && p.ends_with("/") { p[0..p.len() - 1].clone() } else { p }
+}
+
+fn overlay_fallback_dir() -> str needs { std.sys.Env } {
+    let tmp: str = overlay_strip_slash(std.sys.Env.var("TMPDIR") ?? "/tmp")
+    let base: str = if tmp.is_empty() { "/tmp".clone() } else { tmp }
+    let user: str = (std.sys.Env.var("USER") ?? "user").trim()
+    "${base}/blood-drive-${user}"
+}
+
+pub fn overlay_socket_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_DRIVE_OVERLAY_SOCKET") is .Some(v) && !v.trim().is_empty() {
+        return v.trim().clone()
+    }
+    let runtime: str = (std.sys.Env.var("XDG_RUNTIME_DIR") ?? "").trim()
+    if !runtime.is_empty() { return "${runtime}/blood-drive-overlay.sock" }
+    "${overlay_fallback_dir()}/overlay.sock"
+}
+
+fn env_first(name: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) && !v.trim().is_empty() { return v.trim().clone() }
+    fallback.clone()
+}
+
+pub fn overlay_default_ttl_text() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_DRIVE_OVERLAY_TTL_MS") is .Some(v) && !v.trim().is_empty() {
+        return v.trim().clone()
+    }
+    if std.sys.Env.var("BLOOD_DRIVE_OVERLAY_LINGER_MS") is .Some(v) && !v.trim().is_empty() {
+        return v.trim().clone()
+    }
+    "0".clone()
+}
+
+pub fn overlay_idle_seconds_text() -> str needs { std.sys.Env } {
+    env_first("BLOOD_DRIVE_OVERLAY_IDLE_SECONDS", "900")
+}
+
+/// Build the detached shell argv used to auto-start the overlay daemon.
+pub fn overlay_daemon_spawn_argv(helper: str, socket: str, ttl_ms: str, idle_seconds: str) -> Vec<str> {
+    let shell: str = "\"$0\" --daemon --socket \"$1\" --ttl-ms \"$2\" --idle-seconds \"$3\" </dev/null >/dev/null 2>&1 &"
+    ["/bin/sh", "-c", shell, helper.clone(), socket.clone(), ttl_ms.clone(), idle_seconds.clone()]
+}
+
+fn overlay_send_once(sock_path: str, commands: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    let fd: std.os.Fd = match (try std.sys.Unix.connect(sock_path)) {
+        .Ok(f) => move f,
+        .Err(_) => return false,
+    }
+    let sent_ok: bool = match (try std.sys.Net.send(fd, commands)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    std.sys.Net.close_quiet(move fd)
+    sent_ok
+}
+
+fn overlay_spawn_daemon(helper: str, sock: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+    if !try { std.sys.Fs.exists(helper.clone())? } catch { std.sys.IoError { .. } => false } {
+        fail tool_error("overlay helper not found at ${helper} (build with helpers/build-overlay.sh / helpers/macos/build-helper.sh or set BLOOD_DRIVE_OVERLAY_HELPER)")
+    }
+    let argv: Vec<str> = overlay_daemon_spawn_argv(helper, sock, overlay_default_ttl_text(), overlay_idle_seconds_text())
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    for i in 1..argv.len() {
+        if argv.get_cloned(i) is .Some(a) { std.sys.arg(mut cmd, a) }
+    }
+    cmd.env = .Some(overlay_env_entries())
+    std.sys.timeout(mut cmd, 5_000_000_000u64)
+    let ok: bool = try {
+        let out: std.sys.BytesOutput = std.sys.run_bytes(cmd, 4096u64)?
+        match out.status {
+            .Code { code } => code == 0,
+            _ => false,
+        }
+    } catch { std.sys.IoError { .. } => false }
+    if !ok { fail tool_error("could not start overlay daemon ${helper}") }
+}
+
+/// Send commands to the persistent daemon, auto-starting it on first use.
+pub fn overlay_apply(helper: str, sock: str, commands: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { ToolError } {
+    if sock.is_empty() {
+        fail tool_error("overlay helper needs XDG_RUNTIME_DIR (or BLOOD_DRIVE_OVERLAY_SOCKET)")
+    }
+    if sock.len() > 100u64 {
+        fail tool_error("overlay socket path is too long: ${sock}")
+    }
+    if overlay_send_once(sock.clone(), commands.clone()) { return () }
+    overlay_spawn_daemon(helper, sock.clone())?
+    let ready: bool = false
+    let i: u64 = 0
+    while i < 80 && !ready {
+        if overlay_send_once(sock, commands) { ready = true }
+        if !ready { std.time.sleep(std.time.millis(50)) }
+        i += 1
+    }
+    if !ready {
+        fail tool_error("overlay daemon did not start at ${sock} (check ${helper})")
+    }
+}
+
+/// Send commands only if a daemon is already running (used for clear-only).
+pub fn overlay_send_best_effort(sock: str, commands: str) needs { std.sys.Unix, std.sys.Net } {
+    if sock.is_empty() { return () }
+    let _ = overlay_send_once(sock, commands)
+    ()
+}
+
+/// Clear and shut down any running overlay daemon (stop/desktop_stop path).
+pub fn overlay_shutdown_best_effort() needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
+    let sock: str = overlay_socket_path()
+    if sock.is_empty() { return () }
+    let _ = overlay_send_once(sock, "clear\nquit\n")
+    ()
+}
+
+fn overlay_clean_label(label: str) -> str {
+    let out: str = std.text.replace(std.text.replace(std.text.replace(label.clone(), "\n", " "), "\r", " "), "\t", " ")
+    if out.len() > 120 { out[0..out.floor_char_boundary(120)].clone() } else { out }
+}
+
+fn overlay_escape_text(text: str) -> str {
+    let escaped: str = std.text.replace(text.clone(), "\\", "\\\\")
+    escaped = std.text.replace(escaped, "\n", "\\n")
+    escaped = std.text.replace(escaped, "\r", "\\n")
+    escaped = std.text.replace(escaped, "\t", "\\t")
+    if escaped.len() > 1000u64 { escaped[0..escaped.floor_char_boundary(1000u64)].clone() } else { escaped }
+}
+
+/// Overlay annotation command line (shared by Linux and macOS helpers).
+/// Coordinates are normalized 0..1000 over the overlay bounds.
+pub fn overlay_command(a: Action) -> Option<str> {
+    match a {
+        .Mark { x, y, label, color } => .Some("mark ${x.round().to_i64()} ${y.round().to_i64()} ${color} ${overlay_clean_label(label)}\n"),
+        .Arrow { x, y, x2, y2 } => .Some("arrow ${x.round().to_i64()} ${y.round().to_i64()} ${x2.round().to_i64()} ${y2.round().to_i64()} blue\n"),
+        .Draw { points, color } => {
+            let line: str = "draw ${color}"
+            for p in points { line.push(" ${p.0.round().to_i64()} ${p.1.round().to_i64()}") }
+            line.push("\n")
+            .Some(line)
+        },
+        .OverlayText { x, y, text, color, ttl_ms } => {
+            let ttl_part: str = if ttl_ms > 0 { " ttl=${ttl_ms}" } else { "" }
+            .Some("text ${x.round().to_i64()} ${y.round().to_i64()} ${color}${ttl_part} ${overlay_escape_text(text)}\n")
+        },
+        .Clear => .Some("clear\n"),
+        _ => .None,
+    }
+}
+
+fn overlay_action_is_shape(a: Action) -> bool {
+    match a {
+        .Mark { .. } => true,
+        .Arrow { .. } => true,
+        .Draw { .. } => true,
+        .OverlayText { .. } => true,
+        _ => false,
+    }
+}
+
+/// Apply a list of annotation actions over the persistent daemon.
+pub fn overlay_apply_actions(helper: str, sock: str, actions: Vec<Action>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { ToolError } {
+    let cmds: str = ""
+    let has_shape: bool = false
+    for i in 0..actions.len() {
+        let a: Action = actions.get_cloned(i) ?? Action.Clear
+        if overlay_action_is_shape(a.clone()) { has_shape = true }
+        if overlay_command(a) is .Some(line) { cmds.push(line) }
+    }
+    if cmds.is_empty() { return () }
+    if !has_shape {
+        // clear-only: do not start a daemon just to clear nothing
+        overlay_send_best_effort(sock, cmds)
+        return ()
+    }
+    overlay_apply(helper, sock, cmds)?
+}

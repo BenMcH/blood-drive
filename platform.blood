@@ -130,7 +130,7 @@ fn pick_overlay(kind: PlatformKind, session_kind: SessionKind, desktop: str, ove
     if kind == .Fake { return "fake".clone() }
     if kind == .Macos { return "macos-overlay".clone() }
     if kind == .Windows { return "windows-overlay".clone() }
-    if session_kind == .X11 { return "x11".clone() }
+    if session_kind == .X11 { return "none".clone() }
     if session_kind == .Wayland {
         if desktop.contains("sway") || desktop.contains("hypr") || desktop.contains("wlroots") || desktop.contains("river") || desktop.contains("kde") || desktop.contains("plasma") {
             return "layer-shell".clone()

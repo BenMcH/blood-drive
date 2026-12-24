@@ -48,25 +48,15 @@ const TOOLS_JSON: str = """
   },
   {
     "name": "desktop_annotate",
-    "description": "Draw click-through annotations (mark, arrow, draw, clear) on the desktop overlay in pixel coordinates for the current view. Does not click, type or scroll. Dry-run by default; set live:true to draw (requires the server live opt-in).",
+    "description": "Draw click-through annotations (mark, arrow, draw, overlay_text/caption, clear) on the persistent desktop overlay in pixel coordinates for the current view. Annotations accumulate across calls and expire via optional ttl_ms/duration_ms or clear. Does not click, type or scroll. Dry-run by default; set live:true to draw (requires the server live opt-in).",
     "inputSchema": {
       "type": "object",
       "required": [
         "actions"
       ],
       "properties": {
-        "actions": {
-          "type": "array",
-          "minItems": 1,
-          "maxItems": 8,
-          "items": {
-            "type": "object"
-          }
-        },
-        "live": {
-          "type": "boolean",
-          "default": false
-        }
+        "actions": { "type": "array", "minItems": 1, "maxItems": 8, "items": { "type": "object", "description": "mark/arrow/draw/clear, or on-screen text via overlay_text (aliases caption/say_overlay) with x,y,text, optional color and ttl_ms/duration_ms." } },
+        "live": { "type": "boolean", "default": false }
       },
       "additionalProperties": false
     }
@@ -533,8 +523,9 @@ fn tool_annotate(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.
             .Mark { .. } => (),
             .Arrow { .. } => (),
             .Draw { .. } => (),
+            .OverlayText { .. } => (),
             .Clear => (),
-            _ => fail BadInput { message: "desktop_annotate accepts only mark, arrow, draw and clear" },
+            _ => fail BadInput { message: "desktop_annotate accepts only mark, arrow, draw, overlay_text and clear" },
         }
     }
     let live: bool = mcp_get_bool(args, "live") ?? false
@@ -552,6 +543,7 @@ fn tool_annotate(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.
         return output_error("live execution is disabled; restart `blood-drive mcp --allow-live` (or set BLOOD_DRIVE_MCP_ALLOW_LIVE=1)")
     }
     d.ensure_view()?
+    if d.stop_requested() { fail tool_error("stopped by emergency stop") }
     let converted: Vec<Action> = actions_from_pixels(parsed, d.view)
     d.annotate(converted)?
     w.field_str("status", "drawing")
@@ -603,6 +595,17 @@ fn tool_act(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.P
     let converted: Vec<Action> = actions_from_pixels(parsed, d.view)
     let executed: u64 = 0
     for i in 0..converted.len() {
+        if d.stop_requested() {
+            let _stop_result: Option<u64> = try { d.stop(true)?; Option.None } catch { ToolError { .. } => Option.Some(1u64) }
+            w.begin_object()
+            w.field_str("status", "stopped")
+            w.field_u64("executed", executed)
+            w.field_str("error", "stopped by emergency stop")
+            w.end_object()
+            let out: ToolOutput = output_text(w.finish())
+            out.is_error = true
+            return out
+        }
         let a: Action = converted.get_cloned(i) ?? Action.Wait { ms: 0 }
         let failed: Option<str> = try { d.apply(a)?; Option.None } catch { ToolError { message } => Option.Some(message) }
         if failed is .Some(message) {
@@ -631,7 +634,7 @@ fn tool_act(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.P
     output_text(w.finish())
 }
 
-fn tool_stop(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+fn tool_stop(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net } fails { ToolError } {
     let clear: bool = mcp_get_bool(args, "clear") ?? true
     d.stop(clear)?
     let w: std.json.Writer = std.json.Writer.new()
@@ -795,6 +798,11 @@ fn tool_verify(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sy
 }
 
 fn run_tool(name: str, args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput, http.Client } fails { ToolError, BadInput } {
+    if name != "desktop_status" && name != "desktop_stop" && d.stop_requested() {
+        let cleanup_error: Option<str> = try { d.stop(true)?; Option.None } catch { ToolError { message } => Option.Some(message) }
+        if cleanup_error is .Some(m) { return output_error("stopped by emergency stop (cleanup: ${m})") }
+        return output_error("stopped by emergency stop")
+    }
     if name == "desktop_status" {
         output_text(d.status_json())
     } else if name == "desktop_observe" {

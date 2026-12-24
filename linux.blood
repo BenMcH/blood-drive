@@ -440,55 +440,15 @@ fn overlay_helper_path() -> str needs { std.sys.Env } {
     helper_path("BLOOD_DRIVE_OVERLAY_HELPER", "helpers/bd-overlay")
 }
 
-fn kill_overlays() -> bool needs { std.sys.Process } {
-    try { run_cmd_ok(["pkill", "-x", "bd-overlay"], 3_000_000_000u64)?; true } catch { ToolError { .. } => false }
-}
-
-fn clean_label(label: str) -> str {
-    let out: str = std.text.replace(std.text.replace(std.text.replace(label.clone(), "\n", " "), "\r", " "), "\t", " ")
-    if out.len() > 120 { out[0..out.floor_char_boundary(120)].clone() } else { out }
-}
-
-fn overlay_command(a: Action) -> Option<str> {
-    match a {
-        .Mark { x, y, label, color } => .Some("mark ${x.round().to_i64()} ${y.round().to_i64()} ${color} ${clean_label(label)}\n"),
-        .Arrow { x, y, x2, y2 } => .Some("arrow ${x.round().to_i64()} ${y.round().to_i64()} ${x2.round().to_i64()} ${y2.round().to_i64()} blue\n"),
-        .Draw { points, color } => {
-            let line: str = "draw ${color}"
-            for p in points { line.push(" ${p.0.round().to_i64()} ${p.1.round().to_i64()}") }
-            line.push("\n")
-            .Some(line)
-        },
-        .Clear => .Some("clear\n"),
-        _ => .None,
-    }
-}
-
-pub fn linux_annotate(name: str, view: Region, actions: Vec<Action>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
+pub fn linux_annotate(name: str, view: Region, actions: Vec<Action>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { ToolError } {
+    let _ = name;
+    let _ = view;
     let helper: str = overlay_helper_path()
-    if !try { std.sys.Fs.exists(helper)? } catch { std.sys.IoError { .. } => false } {
-        fail tool_error("overlay helper not found at ${helper} (build it with helpers/build-overlay.sh or set BLOOD_DRIVE_OVERLAY_HELPER)")
-    }
-    let cmds: str = ""
-    let had_clear: bool = false
-    for i in 0..actions.len() {
-        let a: Action = actions.get_cloned(i) ?? Action.Clear
-        if a is .Clear { had_clear = true }
-        if overlay_command(a) is .Some(line) { cmds.push(line) }
-    }
-    if had_clear { let _ = kill_overlays() }
-    let has_draw: bool = cmds.contains("mark ") || cmds.contains("arrow ") || cmds.contains("draw ")
-    if !has_draw { return () }
-    let cmd_file: str = "/tmp/blood-drive-overlay-${std.sys.Clock.now()}.txt"
-    let _ = try { std.sys.write_text(cmd_file, cmds)? } catch { std.sys.IoError { .. } => fail tool_error("could not write overlay command file") }
-    let linger: str = std.sys.Env.var("BLOOD_DRIVE_OVERLAY_LINGER_MS") ?? "4000"
-    // Detach the helper through sh so it outlives this short-lived action call.
-    let shell: str = "\"$0\" --linger-ms \"$1\" --file \"$2\" >/dev/null 2>&1 &"
-    let _ = run_cmd_ok(["sh", "-c", shell, helper, linger, cmd_file], 3_000_000_000u64)?
-    ()
+    let sock: str = overlay_socket_path()
+    overlay_apply_actions(helper, sock, actions)?
 }
 
-pub fn linux_overlay_clear(info: PlatformInfo) needs { std.sys.Process } {
-    let _ = kill_overlays()
-    ()
+pub fn linux_overlay_clear(info: PlatformInfo) needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
+    let _ = info;
+    overlay_shutdown_best_effort()
 }

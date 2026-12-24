@@ -81,21 +81,23 @@ test "macos input argv maps pixels and actions" {
 }
 
 test "macos overlay commands and spawn argv" {
-    assert macos_overlay_command(Action.Mark { x: 500.0, y: 250.0, label: "target", color: "blue".clone() }) == .Some("mark 500 250 blue target\n")
-    assert macos_overlay_command(Action.Arrow { x: 10.0, y: 20.0, x2: 30.0, y2: 40.0 }) == .Some("arrow 10 20 30 40 blue\n")
+    assert overlay_command(Action.Mark { x: 500.0, y: 250.0, label: "target", color: "blue".clone() }) == .Some("mark 500 250 blue target\n")
+    assert overlay_command(Action.Arrow { x: 10.0, y: 20.0, x2: 30.0, y2: 40.0 }) == .Some("arrow 10 20 30 40 blue\n")
     let pts: Vec<(f64, f64)> = [(1.0, 2.0), (3.0, 4.0)]
-    assert macos_overlay_command(Action.Draw { points: pts, color: "red".clone() }) == .Some("draw red 1 2 3 4\n")
-    assert macos_overlay_command(Action.Clear) == .Some("clear\n")
-    assert macos_overlay_command(Action.Wait { ms: 10 }) is .None
-    assert macos_clean_label("a\nb\tc\rd") == "a b c d"
+    assert overlay_command(Action.Draw { points: pts, color: "red".clone() }) == .Some("draw red 1 2 3 4\n")
+    assert overlay_command(Action.OverlayText { x: 80.0, y: 90.0, text: "line1\nline2".clone(), color: "amber".clone(), ttl_ms: 2500u64 }) == .Some("text 80 90 amber ttl=2500 line1\\nline2\n")
+    assert overlay_command(Action.Clear) == .Some("clear\n")
+    assert overlay_command(Action.Wait { ms: 10 }) is .None
+    assert overlay_command(Action.Mark { x: 500.0, y: 250.0, label: "a\nb".clone(), color: "blue".clone() }) == .Some("mark 500 250 blue a b\n")
 
-    let spawn: Vec<str> = macos_overlay_spawn_argv("/opt/bd-macos-overlay", "2500", "/tmp/cmds.txt")
-    assert spawn.len() == 6
-    assert (spawn.get_cloned(0) ?? "") == "sh"
+    let spawn: Vec<str> = overlay_daemon_spawn_argv("/opt/bd-macos-overlay", "/tmp/bd.sock", "2500", "900")
+    assert spawn.len() == 7
+    assert (spawn.get_cloned(0) ?? "") == "/bin/sh"
     assert (spawn.get_cloned(1) ?? "") == "-c"
     assert (spawn.get_cloned(3) ?? "") == "/opt/bd-macos-overlay"
-    assert (spawn.get_cloned(4) ?? "") == "2500"
-    assert (spawn.get_cloned(5) ?? "") == "/tmp/cmds.txt"
+    assert (spawn.get_cloned(4) ?? "") == "/tmp/bd.sock"
+    assert (spawn.get_cloned(5) ?? "") == "2500"
+    assert (spawn.get_cloned(6) ?? "") == "900"
 }
 
 test "macos ax argv is bounded" {

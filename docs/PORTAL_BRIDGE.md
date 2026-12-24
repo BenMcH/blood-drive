@@ -155,3 +155,6 @@ Not verified end-to-end in this container:
   the repo if you add persistence; treat them as session-scoped secrets.
 - The daemon socket is created with mode `0600`; stale sockets are removed only
   after a liveness probe fails.
+- `blood-drive stop` sends a best-effort `{"cmd":"close"}` to a running portal
+  daemon to release any held pointer/keyboard state and close the portal
+  session; see [`OVERLAYS.md`](OVERLAYS.md) §3.1.

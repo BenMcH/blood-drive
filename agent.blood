@@ -33,10 +33,36 @@ fn action_needs_approval(a: Action) -> bool {
         .Mark { .. } => false,
         .Arrow { .. } => false,
         .Draw { .. } => false,
+        .OverlayText { .. } => false,
         .Clear => false,
         .Done { .. } => false,
         .Ask { .. } => false,
     }
+}
+
+fn wait_or_stop(ms: u64, session_start: u64) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let total: u64 = std.num.min(ms, 3000u64)
+    let waited: u64 = 0u64
+    while waited < total {
+        if stop_signal_requested(session_start) { return true }
+        let step: u64 = std.num.min(100u64, total - waited)
+        std.time.sleep(std.time.millis(step.to_i64()))
+        waited += step
+    }
+    stop_signal_requested(session_start)
+}
+
+fn agent_stop(mut d: Driver) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    let cleanup_failed: bool = try {
+        d.stop(true)?
+        false
+    } catch { ToolError { .. } => true }
+    if cleanup_failed {
+        aoutln("stopped: emergency stop requested (overlay cleanup reported an error)")
+    } else {
+        aoutln("stopped: emergency stop requested (overlay cleared, held input released)")
+    }
+    130u8
 }
 
 fn validate_plan(actions: Vec<Action>, max_actions: u64) -> Option<str> {
@@ -164,8 +190,10 @@ pub fn agent_cli(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.
     let history: Vec<str> = []
     let last_result: str = ""
     let step: u64 = 1
+    let session_start: u64 = d.session_start_ns
     let overlay_warned: bool = false
     while step <= cfg.max_steps {
+        if stop_signal_requested(session_start) { return agent_stop(mut d) }
         let obs: Observation = try { d.observe()? } catch { ToolError { message } => { aerrln("capture failed: ${message}"); return 1 } }
         let ctx: str = build_context(goal, step, cfg, obs.view, history, last_result)
         aoutln("[step ${step}] ${cfg.provider.model} looking at ${obs.width}x${obs.height} (${obs.backend})")
@@ -184,9 +212,10 @@ pub fn agent_cli(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.
         let done_text: Option<str> = plan_done_text(reply.actions)
         let ask_text: Option<str> = plan_ask_text(reply.actions)
         let executed_input: bool = false
-        let stop_requested: bool = false
+        let halted: bool = false
         let exit_code: u8 = 0
         for ai in 0..reply.actions.len() {
+            if stop_signal_requested(session_start) { return agent_stop(mut d) }
             let a: Action = reply.actions.get_cloned(ai) ?? Action.Wait { ms: 0 }
             let desc: str = describe_action(a.clone())
             match a {
@@ -194,11 +223,11 @@ pub fn agent_cli(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.
                 .Ask { .. } => (),
                 .Wait { ms } => {
                     let wait_ms: u64 = std.num.min(ms, 3000u64)
-                    std.time.sleep(std.time.millis(wait_ms.to_i64()))
+                    if wait_or_stop(wait_ms, session_start) { return agent_stop(mut d) }
                     history_push(mut history, "step ${step}: wait(${wait_ms}ms) -> ok")
                     last_result = "waited ${wait_ms}ms"
                 },
-                .Mark { .. } | .Arrow { .. } | .Draw { .. } | .Clear => {
+                .Mark { .. } | .Arrow { .. } | .Draw { .. } | .OverlayText { .. } | .Clear => {
                     let failed: Option<str> = try { d.annotate([a.clone()])?; Option.None } catch { ToolError { message } => Option.Some(message) }
                     if failed is .Some(message) {
                         if !overlay_warned {
@@ -241,11 +270,12 @@ pub fn agent_cli(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.
                             aerrln("  stopped: action not approved")
                             history_push(mut history, "step ${step}: ${desc} -> not approved")
                             last_result = "not approved by user"
-                            stop_requested = true
+                            halted = true
                             exit_code = 1
                             break
                         }
                     }
+                    if stop_signal_requested(session_start) { return agent_stop(mut d) }
                     let failed: Option<str> = try { d.apply(a.clone())?; Option.None } catch { ToolError { message } => Option.Some(message) }
                     if failed is .Some(message) {
                         aerrln("  action failed: ${message}")
@@ -260,7 +290,7 @@ pub fn agent_cli(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.
                 },
             }
         }
-        if stop_requested { return exit_code }
+        if halted { return exit_code }
         if ask_text is .Some(q) {
             aoutln("question: ${q}")
             return 0

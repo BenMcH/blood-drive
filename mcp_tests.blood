@@ -176,3 +176,21 @@ test "mcp locate and verify error paths with fake driver" {
         }
     }
 }
+
+test "mcp annotate supports overlay text and dry-run" {
+    provide { std.sys.Host } {
+        provide { LinuxInput } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let d: Driver = driver_new_fake(true, false, false, .None)
+        let dry: std.json.Value = call_line(r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"desktop_annotate","arguments":{"actions":[{"name":"overlay_text","x":100,"y":120,"text":"hello\nworld","ttl_ms":1500}]}}}"#, mut d)
+        assert content_text(dry).contains("dry-run")
+        let live: std.json.Value = call_line(r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"desktop_annotate","arguments":{"actions":[{"name":"caption","x":100,"y":120,"text":"hello","color":"amber","duration_ms":1500},{"name":"mark","x":50,"y":60,"label":"here"}],"live":true}}}"#, mut d)
+        let live_text: str = content_text(live)
+        assert live_text.contains("drawing")
+        let stop: std.json.Value = call_line(r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"desktop_stop","arguments":{"clear":true}}}"#, mut d)
+        assert content_text(stop).contains("stopped")
+        assert d.stopped
+        }
+        }
+    }
+}

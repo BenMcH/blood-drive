@@ -44,11 +44,14 @@ Verified on this repository's Ubuntu 24.04 test host:
 | Linux input via `ydotool` 0.1.8 | implemented (needs `ydotoold`) |
 | Linux input via xdg-desktop-portal **RemoteDesktop** helper | implemented; verified against a fake D-Bus portal + persistent CLI session; live GNOME/KDE still unverified |
 | Linux portal **ScreenCast + PipeWire** live frames | implemented (`portal-stream`); GStreamer elements detected + frame path unit-tested; real PipeWire stream not verified end-to-end here |
-| Click-through overlay annotations (Wayland layer-shell) | verified in headless Sway (pixel diff + screenshot) |
-| GNOME native Wayland overlay | not supported (GNOME lacks layer-shell) |
+| Persistent click-through overlay daemon (Wayland layer-shell) | verified in headless Sway: accumulate/clear/TTL/text, socket `0600`, env hygiene |
+| On-screen text annotations (`overlay_text`/`caption`) | verified (Blood tests + headless Sway pixel diff/TTL) |
+| Emergency stop (`blood-drive stop` + compositor hooks) | verified agent/MCP polling + headless Sway clear; X11 double-Esc helper verified under Xvfb; Wayland uses compositor binds |
+| GNOME native Wayland overlay | not supported (GNOME lacks layer-shell); use frame annotation/guide-only |
 | macOS capture via `screencapture` CLI | implemented; pure command tests on Linux; not run on macOS hardware |
 | macOS input via native CoreGraphics helper | implemented (permission error reporting); pure mapping tests on Linux; not run on macOS hardware |
-| macOS click-through overlay via AppKit helper | implemented; pure command/spawn tests on Linux; not run on macOS hardware |
+| macOS persistent click-through overlay daemon via AppKit helper (text/TTL/socket) | implemented; pure protocol/spawn tests on Linux; not run on macOS hardware |
+| macOS emergency-stop helper (CGEventTap double-Esc) | implemented; not compiled/run on macOS hardware (needs Accessibility) |
 | macOS Accessibility tree dump (`ax` helper) | implemented (best effort); not run on macOS hardware |
 | macOS ScreenCaptureKit / AX streaming, multi-display union | planned |
 | Windows capture via PowerShell + System.Windows.Forms/System.Drawing helper | implemented; pure command tests on Linux; not run on Windows hardware |
@@ -75,6 +78,9 @@ Read the research and design notes in [`docs/`](docs/):
   integrity-level/UIPI and DPI notes, capture/input/overlay/AX mapping,
   environment overrides and honest verification status (unverified on Windows
   hardware).
+- [`docs/OVERLAYS.md`](docs/OVERLAYS.md) — persistent overlay daemon protocol,
+  TTLs, on-screen text, click-through behavior, GNOME fallback, emergency stop
+  per OS/compositor, and env vars.
 - [`docs/MCP.md`](docs/MCP.md) — MCP boundary, tool schemas and reference notes.
 - [`docs/BLOOD_RECIPES.md`](docs/BLOOD_RECIPES.md) — verified Blood 0.0.19 API
   recipes used by this implementation.
@@ -94,11 +100,17 @@ blood build --release -o blood-drive
 ./blood-drive doctor
 ```
 
-Optional overlay helper (Wayland layer-shell; needs `libwayland-dev`,
+Optional overlay daemon helper (Wayland layer-shell; needs `libwayland-dev`,
 `wayland-protocols`, `libcairo2-dev`, `clang`):
 
 ```sh
 sh helpers/build-overlay.sh
+```
+
+Optional X11 double-Esc emergency-stop helper (needs `libx11-dev`/XKBlib):
+
+```sh
+sh helpers/build-x11-stop.sh
 ```
 
 macOS helpers (must be built on macOS with Xcode Command Line Tools, then grant
@@ -167,9 +179,14 @@ Provider keys are redacted in status and never logged or sent to tesseract.
 ./blood-drive type "hello"
 ./blood-drive key "ctrl+l"
 
-# Click-through annotations (mark/arrow/draw/clear)
+# Click-through annotations accumulate on the persistent overlay daemon
 ./blood-drive annotate --actions '[{"name":"mark","x":500,"y":500,"label":"target"}]'
+./blood-drive annotate --actions '[{"name":"arrow","x":100,"y":100,"x2":500,"y2":500,"color":"red"}]'
+./blood-drive annotate --actions '[{"name":"overlay_text","x":80,"y":80,"text":"step 1\nOpen Settings","color":"amber","ttl_ms":4000}]'
 ./blood-drive annotate --actions '[{"name":"clear"}]'
+
+# Emergency stop: signals running agent/MCP, clears overlay, releases held input
+./blood-drive stop
 
 # MCP server (newline-delimited JSON-RPC on stdin/stdout)
 ./blood-drive mcp
@@ -253,7 +270,11 @@ Precedence: CLI flags > process environment > `.env` (or
 | `BLOOD_DRIVE_WINDOWS_CAPTURE_PRIMARY` | `1` captures the primary display only on Windows (default full virtual screen) |
 | `BLOOD_DRIVE_PLATFORM` | `fake` or `windows` forced platform detection for tests/smoke runs |
 | `BLOOD_DRIVE_MCP_ALLOW_LIVE` | `1` to permit MCP `live:true` |
-| `BLOOD_DRIVE_OVERLAY_LINGER_MS` | how long annotations stay visible (default 4000) |
+| `BLOOD_DRIVE_OVERLAY_TTL_MS` | default per-shape TTL in ms on the persistent overlay (`0`/unset = persist until clear) |
+| `BLOOD_DRIVE_OVERLAY_LINGER_MS` | legacy alias for `BLOOD_DRIVE_OVERLAY_TTL_MS` when that is unset |
+| `BLOOD_DRIVE_OVERLAY_SOCKET` | overlay daemon Unix socket (default `$XDG_RUNTIME_DIR/blood-drive-overlay.sock`) |
+| `BLOOD_DRIVE_OVERLAY_IDLE_SECONDS` | idle timeout for the overlay daemon (default 900, `0` disables) |
+| `BLOOD_DRIVE_STOP_FILE` | emergency stop marker (default `$XDG_RUNTIME_DIR/blood-drive-stop`) |
 
 Provider presets and verified endpoints are in [`docs/PROVIDERS.md`](docs/PROVIDERS.md).
 Keys are held in process memory only, never written to state files, never
@@ -270,9 +291,9 @@ Tools:
 | --- | --- |
 | `desktop_status` | read-only platform/backend/provider summary, including `ocr_available`/`ocr_backend`/`ocr_note` |
 | `desktop_observe` | capture (or load `image_path` / `image_url`) and return MCP image + metadata; optional `save_path` and local `include_ocr`/`ocr_lang` |
-| `desktop_annotate` | draw click-through marks/arrows/draws/clear on the overlay in pixel coords; dry-run unless `live:true` |
+| `desktop_annotate` | draw click-through marks/arrows/draws/on-screen `overlay_text`/clear on the persistent overlay in pixel coords; annotations accumulate/TTL; dry-run unless `live:true` |
 | `desktop_act` | validate (dry-run) or execute pixel action list (`move`, `click`, `double_click`, `right_click`, `drag`, `scroll`, `type`, `key`, `wait`); `live:true` required for input |
-| `desktop_stop` | mark stopped, clear overlay |
+| `desktop_stop` | mark stopped, clear overlay (and shut down the overlay daemon), release held portal input |
 | `desktop_locate` | locate a target with the configured vision model; strict validated JSON with normalized 0..1000 box, pixel bbox/center, confidence, description; optional dry-run/live overlay mark; never injects input |
 | `desktop_verify` | read-only verification of `expected` against the current/supplied PNG using the configured vision model; returns `verified`/`failed`/`uncertain` + confidence/explanation; optional local OCR; never acts |
 
@@ -322,13 +343,15 @@ block). For observation/annotation-only workflows leave it off.
 ## Architecture
 
 ```
-main.blood        CLI dispatch, direct commands, doctor/observe/annotate
+main.blood        CLI dispatch, direct commands, doctor/observe/annotate/stop
 config.blood      providers, presets, .env parsing, redaction, URL guard
-types.blood       Action model, normalized<->pixel conversion, JSON parse/write
+types.blood       Action model (including overlay_text), normalized<->pixel conversion, JSON parse/write
 image_util.blood  PNG dimensions, base64/data URLs
 platform.blood    environment probing and backend ladder
 driver.blood      capture/execute/annotate state, view tracking, status JSON
 backend.blood     backend dispatch + fake backend
+overlay.blood     persistent overlay daemon client, protocol formatting, minimal env
+stop.blood        emergency stop marker/polling + portal close cleanup
 linux.blood       Linux capture/input/overlay backends
 portal.blood      portal helper client (JSON-lines over Unix socket, minimal env)
 linux_uinput.blood native /dev/uinput virtual absolute pointer + keyboard (FFI)
@@ -337,20 +360,25 @@ windows.blood     Windows PowerShell capture/input/WPF overlay/UIA helper dispat
 provider.blood    OpenAI Responses/Chat/Anthropic HTTP clients + generic JSON queries + prompts
 vision.blood      locate/verify strict reply validation, geometry and prompt packaging
 ocr.blood         local tesseract invocation, minimal env and TSV line-box parser
-agent.blood       capture -> model -> approve -> execute loop
-mcp.blood         MCP schemas, tools and JSON-RPC dispatch (locate/verify/OCR)
+overlay.blood     persistent overlay daemon protocol/socket client
+stop.blood        emergency stop marker polling and marker write
+agent.blood       capture -> model -> approve -> execute loop (checks stop flag)
+mcp.blood         MCP schemas, tools and JSON-RPC dispatch (locate/verify/OCR, stop)
 transport.blood   stdio line/framing loop
-helpers/bd-overlay.c   C Wayland layer-shell + cairo click-through overlay
+helpers/bd-overlay.c   C Wayland layer-shell + cairo persistent click-through overlay daemon
+helpers/bd-x11-stop.c  C X11 XGrabKey double-Esc emergency-stop helper
 helpers/portal_bridge.py  portal Screenshot/RemoteDesktop/PipeWire JSON helper (python3-gi)
 helpers/build-overlay.sh  builds helpers/bd-overlay
+helpers/build-x11-stop.sh builds helpers/bd-x11-stop
 helpers/macos/bd-macos-input.m    C CoreGraphics input + AX tree helper
-helpers/macos/bd-macos-overlay.m  ObjC AppKit click-through overlay helper
-helpers/macos/build-helper.sh     builds both macOS helpers on macOS
+helpers/macos/bd-macos-overlay.m  ObjC AppKit persistent click-through overlay daemon
+helpers/macos/bd-macos-stop.m     ObjC CGEventTap double-Esc emergency-stop helper
+helpers/macos/build-helper.sh     builds macOS helpers on macOS
 helpers/windows/bd-windows-capture.ps1  PowerShell WinForms/System.Drawing screen capture
 helpers/windows/bd-windows-input.ps1    PowerShell Add-Type SendInput/SetCursorPos input
 helpers/windows/bd-windows-overlay.ps1  PowerShell WPF click-through overlay (PID-file clear)
 helpers/windows/bd-windows-ax.ps1       PowerShell UIAutomation tree dump
-scripts/          probes, mock provider(s), portal/agent/wayland end-to-end scripts, udev helper
+scripts/          probes, mock provider(s), portal/agent/wayland/stop end-to-end scripts, udev helper
 tests/            fake D-Bus portal, Python helper and MCP locate/verify/OCR integration tests
 ```
 
@@ -373,10 +401,13 @@ sh scripts/e2e_fake_agent.sh
 # (Chat, Responses, Anthropic; synthetic tesseract, no network/paid keys)
 python3 tests/test_mcp_vision.py
 
-# Headless Wayland integration: capture + overlay pixel diff
+# Headless Wayland integration: capture + persistent overlay accumulation/text/TTL/clear/stop
 sh scripts/wayland-e2e.sh
 # Plus kernel-level uinput verification (requires sudo for /dev/uinput)
 sh scripts/wayland-e2e.sh --with-input
+
+# Emergency stop: agent loop interruption, MCP stop gate, X11 double-Esc (Xvfb)
+sh scripts/stop-e2e.sh
 
 # Read-only environment/portal probe
 sh scripts/wayland-probe.sh
@@ -402,12 +433,13 @@ sh scripts/portal-e2e.sh            # needs built ./blood-drive
 3. **Live/Realtime mode**: stream frames (paced by screen change) and audio to
    OpenAI Realtime / Gemini Live with tool-call approval, as described in
    `docs/PROVIDERS.md` §4.
-4. **Locate/verify hardening**: `desktop_locate`/`desktop_verify` and local OCR
-   are implemented against mock providers; remaining work is real paid/hosted
-   vision-call verification, multi-monitor selection, geometry/bounds feedback
-   on real hardware and broader OCR language-pack probes.
-5. **Persistent overlay daemon** so annotations accumulate and clear
-   immediately, and global emergency-stop hotkeys per compositor.
+4. **Verification hardening for new backends/features**: validate the portal,
+   locate/verify/OCR, macOS and Windows helpers on real hardware/providers;
+   remaining work is hosted vision verification, live GNOME/KDE + real PipeWire
+   stream checks, multi-monitor selection/DPI and broader OCR language probes.
+5. **Remaining overlay/stop polish**: verify macOS AppKit overlay/stop helpers
+   on real macOS hardware, add native X11 overlay fallback, optional
+   GlobalShortcuts portal support, compositor hotplug and per-output coordinates.
 6. **Safety polish**: region-scoped OCR secrets filter, per-action undo where
    available, optional redaction of screenshots before upload.
 
@@ -424,8 +456,16 @@ sh scripts/portal-e2e.sh            # needs built ./blood-drive
 - `/dev/uinput` access allows injecting arbitrary input into the session; grant
   it only to trusted users. The overlay helper is click-through and advertises
   no keyboard interactivity.
-- On Wayland, global emergency-stop hotkeys are not available to ordinary
-  clients; stop the agent process (Ctrl+C) or use the MCP `desktop_stop` tool.
+- Emergency stop: `blood-drive stop` writes a session stop marker, clears the
+  overlay, and closes held portal input; agent/MCP loops check it before and
+  between actions (cooperative, not kernel preemption). On Wayland bind a
+  compositor shortcut to `blood-drive stop`; on X11 the optional
+  `helpers/bd-x11-stop` grabs Escape globally for double-Esc (opt-in; it
+  captures Escape from X11 apps while running); on macOS there is an optional
+  CGEventTap helper requiring Accessibility. See `docs/OVERLAYS.md`.
+- The overlay daemon runs with a minimal explicit environment (provider keys
+  are not passed), its socket is mode `0600` in a `0700` runtime directory, and
+  its layer/AppKit surfaces are click-through with no keyboard interactivity.
 - The portal helper runs with a minimal explicit environment (provider keys
   are not passed) and its daemon socket is mode `0600`. Portal permissions are
   session-scoped; revoking or closing the portal dialog immediately revokes
