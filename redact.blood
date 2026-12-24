@@ -1,0 +1,460 @@
+namespace blood_drive
+
+// Pure-Blood PNG decode/encode + screenshot redaction. Used before screenshots
+// leave the process toward model providers or MCP clients. Dimensions are
+// preserved; coordinate space used for clicks is unchanged.
+
+struct RgbaImage {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+fn png_be_u32(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24)
+        | (bytes[at + 1u64].to_u32() << 16)
+        | (bytes[at + 2u64].to_u32() << 8)
+        | bytes[at + 3u64].to_u32()
+}
+
+fn png_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v >> 24).to_u8())
+    out.push((v >> 16).to_u8())
+    out.push((v >> 8).to_u8())
+    out.push(v.to_u8())
+}
+
+fn png_crc_step(crc: u32, b: u8) -> u32 {
+    let c: u32 = crc ^ b.to_u32()
+    for _ in 0..8 {
+        if (c & 1u32) != 0u32 { c = (c >> 1) ^ 0xedb88320u32 } else { c = c >> 1 }
+    }
+    c
+}
+
+fn png_crc_parts(kind: str, data: [u8]) -> u32 {
+    let crc: u32 = 0xffffffffu32
+    for i in 0..kind.len() {
+        crc = png_crc_step(crc, kind.byte(i))
+    }
+    for i in 0..data.len() {
+        crc = png_crc_step(crc, data[i])
+    }
+    crc ^ 0xffffffffu32
+}
+
+fn png_push_chunk(mut out: Vec<u8>, kind: str, data: [u8]) {
+    png_push_u32(mut out, data.len().to_u32())
+    for i in 0..kind.len() { out.push(kind.byte(i)) }
+    for i in 0..data.len() { out.push(data[i]) }
+    png_push_u32(mut out, png_crc_parts(kind, data))
+}
+
+fn png_chunk_is(bytes: [u8], at: u64, kind: str) -> bool {
+    if at + 4u64 > bytes.len() { return false }
+    for i in 0..4u64 {
+        if bytes[at + i] != kind.byte(i) { return false }
+    }
+    true
+}
+
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p: i32 = a.to_i32() + b.to_i32() - c.to_i32()
+    let pa: i32 = if p > a.to_i32() { p - a.to_i32() } else { a.to_i32() - p }
+    let pb: i32 = if p > b.to_i32() { p - b.to_i32() } else { b.to_i32() - p }
+    let pc: i32 = if p > c.to_i32() { p - c.to_i32() } else { c.to_i32() - p }
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+fn png_channels(color: u8) -> u64 {
+    if color == 0u8 { 1u64 }
+    else if color == 2u8 { 3u64 }
+    else if color == 3u8 { 1u64 }
+    else if color == 4u8 { 2u64 }
+    else if color == 6u8 { 4u64 }
+    else { 0u64 }
+}
+
+fn png_depth_valid(color: u8, depth: u8) -> bool {
+    if color == 0u8 { depth == 1u8 || depth == 2u8 || depth == 4u8 || depth == 8u8 || depth == 16u8 }
+    else if color == 2u8 || color == 4u8 || color == 6u8 { depth == 8u8 || depth == 16u8 }
+    else if color == 3u8 { depth == 1u8 || depth == 2u8 || depth == 4u8 || depth == 8u8 }
+    else { false }
+}
+
+fn png_push_rgba(mut out: Vec<u8>, r: u8, g: u8, b: u8, a: u8) {
+    out.push(r)
+    out.push(g)
+    out.push(b)
+    out.push(a)
+}
+
+fn png_palette_rgba(palette: [u8], trns: [u8], idx: u64) -> (u8, u8, u8, u8) fails { ToolError } {
+    let off: u64 = idx * 3u64
+    if off + 3u64 > palette.len() { fail tool_error("PNG palette index out of range") }
+    let a: u8 = if idx < trns.len() { trns[idx] } else { 255u8 }
+    (palette[off], palette[off + 1u64], palette[off + 2u64], a)
+}
+
+fn png_decode_rgba_inner(bytes: [u8]) -> RgbaImage fails { ToolError } {
+    if bytes.len() < 8u64 { fail tool_error("not a PNG image") }
+    if bytes[0] != 137u8 || bytes[1] != 80u8 || bytes[2] != 78u8 || bytes[3] != 71u8
+        || bytes[4] != 13u8 || bytes[5] != 10u8 || bytes[6] != 26u8 || bytes[7] != 10u8 {
+        fail tool_error("not a PNG image")
+    }
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let depth: u8 = 0u8
+    let color: u8 = 0u8
+    let interlace: u8 = 0u8
+    let saw_ihdr: bool = false
+    let saw_iend: bool = false
+    let palette: Vec<u8> = []
+    let trns: Vec<u8> = []
+    let idat: Vec<u8> = []
+    let pos: u64 = 8u64
+    while pos + 12u64 <= bytes.len() {
+        let len: u64 = png_be_u32(bytes, pos).to_u64()
+        if pos + 12u64 + len > bytes.len() { fail tool_error("truncated PNG chunk") }
+        let data_start: u64 = pos + 8u64
+        let data_end: u64 = data_start + len
+        if png_chunk_is(bytes, pos + 4u64, "IHDR") {
+            if len < 13u64 { fail tool_error("invalid PNG IHDR chunk") }
+            width = png_be_u32(bytes, data_start)
+            height = png_be_u32(bytes, data_start + 4u64)
+            depth = bytes[data_start + 8u64]
+            color = bytes[data_start + 9u64]
+            let comp: u8 = bytes[data_start + 10u64]
+            let filt: u8 = bytes[data_start + 11u64]
+            interlace = bytes[data_start + 12u64]
+            if comp != 0u8 || filt != 0u8 { fail tool_error("unsupported PNG compression/filter method") }
+            if interlace != 0u8 { fail tool_error("interlaced PNG images are not supported for redaction") }
+            saw_ihdr = true
+        } else if png_chunk_is(bytes, pos + 4u64, "PLTE") {
+            for k in data_start..data_end { palette.push(bytes[k]) }
+        } else if png_chunk_is(bytes, pos + 4u64, "tRNS") {
+            for k in data_start..data_end { trns.push(bytes[k]) }
+        } else if png_chunk_is(bytes, pos + 4u64, "IDAT") {
+            for k in data_start..data_end { idat.push(bytes[k]) }
+        } else if png_chunk_is(bytes, pos + 4u64, "IEND") {
+            saw_iend = true
+            break
+        }
+        pos = data_end + 4u64
+    }
+    let _ = saw_iend
+    if !saw_ihdr { fail tool_error("PNG missing IHDR chunk") }
+    if width == 0u32 || height == 0u32 { fail tool_error("PNG has zero dimensions") }
+    if !png_depth_valid(color, depth) { fail tool_error("unsupported PNG color type/bit depth (${color}/${depth})") }
+    if idat.is_empty() { fail tool_error("PNG has no image data") }
+    let w64: u64 = width.to_u64()
+    let h64: u64 = height.to_u64()
+    if w64 > 20000u64 || h64 > 20000u64 || w64 * h64 > 40_000_000u64 {
+        fail tool_error("PNG image is too large to redact safely")
+    }
+    let channels: u64 = png_channels(color)
+    let bits_per_pixel: u64 = channels * depth.to_u64()
+    let row_bytes: u64 = (w64 * bits_per_pixel + 7u64) / 8u64
+    let expected: u64 = (row_bytes + 1u64) * h64
+    if expected > 256_000_000u64 { fail tool_error("PNG decoded size limit exceeded") }
+    let raw: Vec<u8> = try {
+        std.compress.deflate.inflate_zlib(idat.view_of(), std.compress.deflate.Options {
+            max_out: expected,
+            max_blocks: 1_000_000u64,
+            size_hint: expected,
+        })?
+    } catch { _ => fail tool_error("could not decompress PNG image data") }
+    if raw.len() != expected { fail tool_error("PNG decompressed data has unexpected length") }
+    let bpp: u64 = if bits_per_pixel < 8u64 { 1u64 } else { bits_per_pixel / 8u64 }
+    // Unfilter scanlines in place.
+    for y in 0..h64 {
+        let row_start: u64 = y * (row_bytes + 1u64) + 1u64
+        let filt: u8 = raw[row_start - 1u64]
+        if filt > 4u8 { fail tool_error("unsupported PNG scanline filter: ${filt}") }
+        for x in 0..row_bytes {
+            let left: u8 = if x >= bpp { raw[row_start + x - bpp] } else { 0u8 }
+            let up: u8 = if y > 0u64 { raw[row_start - (row_bytes + 1u64) + x] } else { 0u8 }
+            let upleft: u8 = if y > 0u64 && x >= bpp { raw[row_start - (row_bytes + 1u64) + x - bpp] } else { 0u8 }
+            let pred: u8 = if filt == 0u8 { 0u8 }
+                else if filt == 1u8 { left }
+                else if filt == 2u8 { up }
+                else if filt == 3u8 { ((left.to_u32() + up.to_u32()) / 2u32).to_u8() }
+                else { paeth(left, up, upleft) }
+            let idx: u64 = row_start + x
+            raw[idx] = std.u8.wrapping_add(raw[idx], pred)
+        }
+    }
+    if color == 3u8 && (palette.len() < 3u64 || palette.len() % 3u64 != 0u64) {
+        fail tool_error("PNG palette is missing or malformed")
+    }
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(w64 * h64 * 4u64)
+    for y in 0..h64 {
+        let row_start: u64 = y * (row_bytes + 1u64) + 1u64
+        for x in 0..w64 {
+            if depth == 8u8 {
+                let base: u64 = row_start + x * channels
+                if color == 0u8 {
+                    let v: u8 = raw[base]
+                    png_push_rgba(mut pixels, v, v, v, 255u8)
+                } else if color == 2u8 {
+                    png_push_rgba(mut pixels, raw[base], raw[base + 1u64], raw[base + 2u64], 255u8)
+                } else if color == 3u8 {
+                    let idx: u64 = raw[base].to_u64()
+                    let (r, g, b, a) = png_palette_rgba(palette.view_of(), trns.view_of(), idx)?
+                    png_push_rgba(mut pixels, r, g, b, a)
+                } else if color == 4u8 {
+                    let v: u8 = raw[base]
+                    png_push_rgba(mut pixels, v, v, v, raw[base + 1u64])
+                } else {
+                    png_push_rgba(mut pixels, raw[base], raw[base + 1u64], raw[base + 2u64], raw[base + 3u64])
+                }
+            } else if depth == 16u8 {
+                let base: u64 = row_start + x * channels * 2u64
+                if color == 0u8 {
+                    let v: u8 = raw[base]
+                    png_push_rgba(mut pixels, v, v, v, 255u8)
+                } else if color == 2u8 {
+                    png_push_rgba(mut pixels, raw[base], raw[base + 2u64], raw[base + 4u64], 255u8)
+                } else if color == 4u8 {
+                    let v: u8 = raw[base]
+                    png_push_rgba(mut pixels, v, v, v, raw[base + 2u64])
+                } else {
+                    png_push_rgba(mut pixels, raw[base], raw[base + 2u64], raw[base + 4u64], raw[base + 6u64])
+                }
+            } else {
+                let bit_offset: u64 = x * depth.to_u64()
+                let byte_idx: u64 = row_start + bit_offset / 8u64
+                let shift: u64 = 8u64 - depth.to_u64() - (bit_offset % 8u64)
+                let mask: u16 = (1u16 << depth.to_u16()) - 1u16
+                let value: u16 = (raw[byte_idx].to_u16() >> shift.to_u16()) & mask
+                if color == 0u8 {
+                    let maxv: u16 = mask
+                    let v: u8 = if maxv == 0u16 { 0u8 } else { ((value.to_u32() * 255u32) / maxv.to_u32()).to_u8() }
+                    png_push_rgba(mut pixels, v, v, v, 255u8)
+                } else {
+                    let (r, g, b, a) = png_palette_rgba(palette.view_of(), trns.view_of(), value.to_u64())?
+                    png_push_rgba(mut pixels, r, g, b, a)
+                }
+            }
+        }
+    }
+    RgbaImage { width, height, pixels }
+}
+
+priv fn png_decode_rgba(bytes: [u8]) -> (u32, u32, Vec<u8>) fails { ToolError } {
+    let img: RgbaImage = png_decode_rgba_inner(bytes)?
+    (img.width, img.height, img.pixels)
+}
+
+/// Minimal RGBA8 PNG encoder (all pixels opaque/alpha as provided).
+pub fn png_encode_rgba(width: u32, height: u32, pixels: [u8]) -> Vec<u8> fails { ToolError } {
+    if width == 0u32 || height == 0u32 { fail tool_error("cannot encode zero-size PNG") }
+    let w64: u64 = width.to_u64()
+    let h64: u64 = height.to_u64()
+    let need: u64 = w64 * h64 * 4u64
+    if pixels.len() != need { fail tool_error("PNG pixel buffer length does not match dimensions") }
+    let ihdr: Vec<u8> = []
+    png_push_u32(mut ihdr, width)
+    png_push_u32(mut ihdr, height)
+    ihdr.push(8u8)
+    ihdr.push(6u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    let raw: Vec<u8> = Vec.with_capacity<u8>(h64 * (1u64 + w64 * 4u64))
+    for y in 0..h64 {
+        raw.push(0u8)
+        let base: u64 = y * w64 * 4u64
+        for x in 0..w64 * 4u64 {
+            raw.push(pixels[base + x])
+        }
+    }
+    let compressed: Vec<u8> = std.compress.deflate.deflate_zlib(raw.view_of())
+    let out: Vec<u8> = []
+    for b in [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8] { out.push(b) }
+    png_push_chunk(mut out, "IHDR", ihdr.view_of())
+    png_push_chunk(mut out, "IDAT", compressed.view_of())
+    png_push_chunk(mut out, "IEND", [])
+    out
+}
+
+fn redact_rect_bounds(rect: Region, width: u32, height: u32) -> Option<(u64, u64, u64, u64)> {
+    let wf: f64 = width.to_f64()
+    let hf: f64 = height.to_f64()
+    let x0f: f64 = rect.x.round()
+    let y0f: f64 = rect.y.round()
+    let x1f: f64 = (rect.x + rect.width).round()
+    let y1f: f64 = (rect.y + rect.height).round()
+    if x1f <= 0.0 || y1f <= 0.0 || x0f >= wf || y0f >= hf { return .None }
+    let x0f_c: f64 = std.num.max(x0f, 0.0)
+    let y0f_c: f64 = std.num.max(y0f, 0.0)
+    let x1f_c: f64 = std.num.min(x1f, wf)
+    let y1f_c: f64 = std.num.min(y1f, hf)
+    let x0: u64 = x0f_c.to_u64()
+    let y0: u64 = y0f_c.to_u64()
+    let x1: u64 = x1f_c.to_u64()
+    let y1: u64 = y1f_c.to_u64()
+    if x0 >= x1 || y0 >= y1 { return .None }
+    .Some((x0, y0, x1, y1))
+}
+
+fn redact_fill_solid(mut img: RgbaImage, x0: u64, y0: u64, x1: u64, y1: u64) {
+    let w: u64 = img.width.to_u64()
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let idx: u64 = (y * w + x) * 4u64
+            img.pixels[idx] = 0u8
+            img.pixels[idx + 1u64] = 0u8
+            img.pixels[idx + 2u64] = 0u8
+            img.pixels[idx + 3u64] = 255u8
+        }
+    }
+}
+
+fn redact_blur_horizontal(src: [u8], mut dst: Vec<u8>, w: u64, h: u64, radius: u64) {
+    for y in 0..h {
+        let row: u64 = y * w * 4u64
+        let s0: u64 = 0u64
+        let s1: u64 = 0u64
+        let s2: u64 = 0u64
+        let s3: u64 = 0u64
+        let init_end: u64 = std.num.min(radius, w - 1u64)
+        for k in 0..=init_end {
+            let idx: u64 = row + k * 4u64
+            s0 += src[idx].to_u64()
+            s1 += src[idx + 1u64].to_u64()
+            s2 += src[idx + 2u64].to_u64()
+            s3 += src[idx + 3u64].to_u64()
+        }
+        let start: u64 = 0u64
+        let end: u64 = init_end
+        for x in 0..w {
+            let count: u64 = end - start + 1u64
+            let out_idx: u64 = row + x * 4u64
+            dst[out_idx] = (s0 / count).to_u8()
+            dst[out_idx + 1u64] = (s1 / count).to_u8()
+            dst[out_idx + 2u64] = (s2 / count).to_u8()
+            dst[out_idx + 3u64] = (s3 / count).to_u8()
+            if x + 1u64 < w {
+                let new_end: u64 = std.num.min(w - 1u64, x + 1u64 + radius)
+                if new_end > end {
+                    let idx: u64 = row + new_end * 4u64
+                    s0 += src[idx].to_u64()
+                    s1 += src[idx + 1u64].to_u64()
+                    s2 += src[idx + 2u64].to_u64()
+                    s3 += src[idx + 3u64].to_u64()
+                    end = new_end
+                }
+                let new_start: u64 = if x + 1u64 > radius { x + 1u64 - radius } else { 0u64 }
+                if new_start > start {
+                    let idx: u64 = row + start * 4u64
+                    s0 -= src[idx].to_u64()
+                    s1 -= src[idx + 1u64].to_u64()
+                    s2 -= src[idx + 2u64].to_u64()
+                    s3 -= src[idx + 3u64].to_u64()
+                    start = new_start
+                }
+            }
+        }
+    }
+}
+
+fn redact_blur_vertical(src: [u8], mut dst: Vec<u8>, w: u64, h: u64, radius: u64) {
+    for x in 0..w {
+        let col: u64 = x * 4u64
+        let s0: u64 = 0u64
+        let s1: u64 = 0u64
+        let s2: u64 = 0u64
+        let s3: u64 = 0u64
+        let init_end: u64 = std.num.min(radius, h - 1u64)
+        for k in 0..=init_end {
+            let idx: u64 = k * w * 4u64 + col
+            s0 += src[idx].to_u64()
+            s1 += src[idx + 1u64].to_u64()
+            s2 += src[idx + 2u64].to_u64()
+            s3 += src[idx + 3u64].to_u64()
+        }
+        let start: u64 = 0u64
+        let end: u64 = init_end
+        for y in 0..h {
+            let count: u64 = end - start + 1u64
+            let out_idx: u64 = y * w * 4u64 + col
+            dst[out_idx] = (s0 / count).to_u8()
+            dst[out_idx + 1u64] = (s1 / count).to_u8()
+            dst[out_idx + 2u64] = (s2 / count).to_u8()
+            dst[out_idx + 3u64] = (s3 / count).to_u8()
+            if y + 1u64 < h {
+                let new_end: u64 = std.num.min(h - 1u64, y + 1u64 + radius)
+                if new_end > end {
+                    let idx: u64 = new_end * w * 4u64 + col
+                    s0 += src[idx].to_u64()
+                    s1 += src[idx + 1u64].to_u64()
+                    s2 += src[idx + 2u64].to_u64()
+                    s3 += src[idx + 3u64].to_u64()
+                    end = new_end
+                }
+                let new_start: u64 = if y + 1u64 > radius { y + 1u64 - radius } else { 0u64 }
+                if new_start > start {
+                    let idx: u64 = start * w * 4u64 + col
+                    s0 -= src[idx].to_u64()
+                    s1 -= src[idx + 1u64].to_u64()
+                    s2 -= src[idx + 2u64].to_u64()
+                    s3 -= src[idx + 3u64].to_u64()
+                    start = new_start
+                }
+            }
+        }
+    }
+}
+
+fn redact_blur_rect(mut img: RgbaImage, x0: u64, y0: u64, x1: u64, y1: u64) {
+    let rw: u64 = x1 - x0
+    let rh: u64 = y1 - y0
+    if rw < 3u64 || rh < 3u64 {
+        redact_fill_solid(mut img, x0, y0, x1, y1)
+        return ()
+    }
+    let full_w: u64 = img.width.to_u64()
+    let buf_a: Vec<u8> = Vec.with_capacity<u8>(rw * rh * 4u64)
+    let buf_b: Vec<u8> = Vec.with_capacity<u8>(rw * rh * 4u64)
+    for _ in 0..rw * rh * 4u64 { buf_a.push(0u8); buf_b.push(0u8) }
+    for y in 0..rh {
+        for x in 0..rw {
+            let src_idx: u64 = ((y0 + y) * full_w + (x0 + x)) * 4u64
+            let dst_idx: u64 = (y * rw + x) * 4u64
+            for c in 0..4u64 { buf_a[dst_idx + c] = img.pixels[src_idx + c] }
+        }
+    }
+    let radius: u64 = std.num.clamp(std.num.min(rw, rh) / 5u64, 2u64, 24u64)
+    // Two box-blur passes stay within the redacted rectangle (clamped edges).
+    redact_blur_horizontal(buf_a.view_of(), mut buf_b, rw, rh, radius)
+    redact_blur_vertical(buf_b.view_of(), mut buf_a, rw, rh, radius)
+    redact_blur_horizontal(buf_a.view_of(), mut buf_b, rw, rh, radius)
+    redact_blur_vertical(buf_b.view_of(), mut buf_a, rw, rh, radius)
+    for y in 0..rh {
+        for x in 0..rw {
+            let src_idx: u64 = (y * rw + x) * 4u64
+            let dst_idx: u64 = ((y0 + y) * full_w + (x0 + x)) * 4u64
+            for c in 0..4u64 { img.pixels[dst_idx + c] = buf_a[src_idx + c] }
+        }
+    }
+}
+
+/// Apply configured redaction rectangles to a PNG screenshot. An empty region
+/// list is a byte-for-byte no-op. Output dimensions match input dimensions.
+pub fn apply_redaction_png(bytes: Vec<u8>, regions: Vec<Region>, mode: RedactMode) -> Vec<u8> fails { ToolError } {
+    if regions.is_empty() { return bytes.clone() }
+    let img: RgbaImage = png_decode_rgba_inner(bytes.view_of())?
+    for i in 0..regions.len() {
+        let r: Region = regions.get_cloned(i) ?? Region { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+        if redact_rect_bounds(r, img.width, img.height) is .Some(bounds) {
+            let (x0, y0, x1, y1) = bounds
+            if mode == .Solid {
+                redact_fill_solid(mut img, x0, y0, x1, y1)
+            } else {
+                redact_blur_rect(mut img, x0, y0, x1, y1)
+            }
+        }
+    }
+    png_encode_rgba(img.width, img.height, img.pixels.view_of())?
+}

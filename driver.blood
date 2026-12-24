@@ -8,6 +8,22 @@ pub struct Observation {
     pub backend: str,
 }
 
+@derive(Copy, Show)
+pub struct ScrollUndo {
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub dx: f64,
+    pub dy: f64,
+    pub view: Region,
+}
+
+pub struct LastActionRecord {
+    pub kind: str,
+    pub description: str,
+    pub undoable: bool,
+    pub scroll: Option<ScrollUndo>,
+}
+
 pub struct Driver {
     pub info: PlatformInfo,
     pub screen_region: Option<Region>,
@@ -22,6 +38,12 @@ pub struct Driver {
     pub overlay_override: str,
     pub provider_line: str,
     pub session_start_ns: u64,
+    pub redact_regions: Vec<Region>,
+    pub redact_mode: RedactMode,
+    pub audit_log: str,
+    pub undo_path: str,
+    pub last_action: Option<LastActionRecord>,
+    pub warnings: Vec<str>,
 }
 
 pub fn full_region(width: f64, height: f64) -> Region {
@@ -44,7 +66,20 @@ pub fn driver_new(allow_live: bool, guide_only: bool, dry_run: bool, screen_regi
         overlay_override: overlay_override.clone(),
         provider_line: provider_line.clone(),
         session_start_ns: wall_ns_u64(),
+        redact_regions: [],
+        redact_mode: .Solid,
+        audit_log: "",
+        undo_path: "",
+        last_action: .None,
+        warnings: [],
     }
+}
+
+/// Apply configured redaction to PNG bytes before they leave the process.
+/// Dimensions are preserved; empty regions are a no-op.
+pub fn redact_png_for_driver(d: Driver, png: Vec<u8>) -> Vec<u8> fails { ToolError } {
+    if d.redact_regions.is_empty() { return png.clone() }
+    apply_redaction_png(png.clone(), d.redact_regions.clone(), d.redact_mode)?
 }
 
 pub fn Driver.observe(mut d: Driver) -> Observation needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { ToolError } {
@@ -54,10 +89,13 @@ pub fn Driver.observe(mut d: Driver) -> Observation needs { std.sys.Process, std
     } else {
         full_region(cap.width.to_f64(), cap.height.to_f64())
     }
+    let png: Vec<u8> = if d.redact_regions.is_empty() { cap.png.clone() } else {
+        try { redact_png_for_driver(d, cap.png.clone())? } catch { ToolError { message } => fail tool_error("refusing unredacted capture: ${message}") }
+    }
     d.view = view
     d.has_view = true
     Observation {
-        png: cap.png,
+        png,
         width: cap.width,
         height: cap.height,
         view,
@@ -75,7 +113,239 @@ pub fn Driver.ensure_view(mut d: Driver) -> () needs { std.sys.Process, std.sys.
 pub fn Driver.apply(mut d: Driver, action: Action) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput } fails { ToolError } {
     if d.stopped { fail tool_error("desktop session is stopped") }
     d.ensure_view()?
+    let rec: Option<LastActionRecord> = last_action_record(action.clone(), d.view)
     backend_execute(d.info, d.view, action)?
+    if rec is .Some(r) {
+        d.last_action = .Some(r)
+        persist_last_action(mut d)
+    }
+    ()
+}
+
+fn push_warning_once(mut d: Driver, message: str) {
+    let present: bool = false
+    for i in 0..d.warnings.len() {
+        if d.warnings.get_cloned(i) is .Some(w) && w == message { present = true }
+    }
+    if !present { d.warnings.push(message.clone()) }
+}
+
+fn scroll_text(sc: ScrollUndo) -> str {
+    "scroll(${sc.dx.round().to_i64()},${sc.dy.round().to_i64()})"
+}
+
+pub fn inverse_scroll_action(sc: ScrollUndo) -> Action {
+    Action.Scroll { x: sc.x, y: sc.y, dx: -sc.dx, dy: -sc.dy }
+}
+
+fn last_action_record(a: Action, view: Region) -> Option<LastActionRecord> {
+    match a {
+        .Move { .. } | .Click { .. } | .Drag { .. } | .TypeText { .. } | .Key { .. } => {
+            .Some(LastActionRecord {
+                kind: describe_action(a.clone()).split("(").get_cloned(0) ?? "input".clone(),
+                description: redact_description(a.clone()),
+                undoable: false,
+                scroll: .None,
+            })
+        },
+        .Scroll { x, y, dx, dy } => {
+            if dx == 0.0 && dy == 0.0 {
+                return .None
+            }
+            let sc: ScrollUndo = ScrollUndo { x, y, dx, dy, view }
+            .Some(LastActionRecord {
+                kind: "scroll".clone(),
+                description: "scroll(${dx.round().to_i64()},${dy.round().to_i64()})".clone(),
+                undoable: true,
+                scroll: .Some(sc),
+            })
+        },
+        _ => .None,
+    }
+}
+
+pub fn undo_state_path(state_dir: str) -> str {
+    let s: str = state_dir.trim().clone()
+    if s.is_empty() { return "".clone() }
+    if s.ends_with("/") { "${s}undo.json".clone() } else { "${s}/undo.json".clone() }
+}
+
+fn undo_parent(path: str) -> str {
+    let last: u64 = 0u64
+    let found: bool = false
+    for i in 0..path.len() {
+        let b: u8 = path.byte(i)
+        if b == 47u8 || b == 92u8 { last = i; found = true }
+    }
+    if !found { return "".clone() }
+    if last == 0u64 { return "/".clone() }
+    path[0..last].clone()
+}
+
+fn write_undo_state(path: str, sc: ScrollUndo) -> Option<str> needs { std.sys.Fs } {
+    let parent: str = undo_parent(path.clone())
+    if !parent.is_empty() {
+        let pexists: bool = try { std.sys.Fs.exists(parent.clone())? } catch { std.sys.IoError { .. } => false }
+        if !pexists {
+            let created: bool = try {
+                std.sys.Fs.create_dir_mode(parent.clone(), 0o700u32)?
+                true
+            } catch { std.sys.IoError { .. } => try { std.sys.Fs.make_dir_all(parent.clone())?; true } catch { std.sys.IoError { .. } => false } }
+            if !created { return .Some("could not create undo state directory") }
+        } else {
+            let pst: std.sys.Stat = try { std.sys.Fs.lstat(parent.clone())? } catch { std.sys.IoError { .. } => return .Some("could not inspect undo state directory") }
+            if pst.kind != .Dir { return .Some("undo state path parent is not a directory") }
+        }
+    }
+    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        let st: std.sys.Stat = try { std.sys.Fs.lstat(path.clone())? } catch { std.sys.IoError { .. } => return .Some("could not inspect undo state file") }
+        match st.kind {
+            .Symlink => return .Some("refusing symlinked undo state file"),
+            .File => (),
+            _ => return .Some("undo state path is not a regular file"),
+        }
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 1u64)
+    w.field_str("kind", "scroll")
+    if sc.x is .Some(xv) { w.key("x"); w.f64(xv) } else { w.field_null("x") }
+    if sc.y is .Some(yv) { w.key("y"); w.f64(yv) } else { w.field_null("y") }
+    w.field_f64("dx", sc.dx)
+    w.field_f64("dy", sc.dy)
+    w.key("view")
+    write_view(mut w, sc.view)
+    w.end_object()
+    let text: str = w.finish()
+    let op: std.path.OsPath = std.path.OsPath.from_str(path.clone())
+    let fd: std.os.Fd = match (try std.sys.Fs.open_mode_os(op, .Truncate, 0o600u32)) {
+        .Ok(f) => move f,
+        .Err(_) => return .Some("could not open undo state file"),
+    }
+    let bytes: Vec<u8> = []
+    for i in 0..text.len() { bytes.push(text.byte(i)) }
+    let ok: bool = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        std.sys.set_file_mode(fd, 0o600u32)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    std.sys.close_quiet(move fd)
+    if !ok { .Some("could not write undo state file") } else { .None }
+}
+
+fn remove_undo_file(path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return () }
+    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    if !exists { return () }
+    let st: std.sys.Stat = try { std.sys.Fs.lstat(path.clone())? } catch { std.sys.IoError { .. } => return () }
+    if st.kind == .Symlink || st.kind == .File {
+        let _ = try { std.sys.Fs.remove(path.clone())?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+fn persist_last_action(mut d: Driver) needs { std.sys.Fs } {
+    if d.undo_path.is_empty() { return () }
+    let wrote: Option<str> = match d.last_action.clone() {
+        .Some(rec) => if rec.undoable && rec.scroll is .Some(sc) {
+            write_undo_state(d.undo_path.clone(), sc)
+        } else {
+            remove_undo_file(d.undo_path.clone())
+            .None
+        },
+        .None => {
+            remove_undo_file(d.undo_path.clone())
+            .None
+        },
+    }
+    if wrote is .Some(message) { push_warning_once(mut d, "undo state: ${message}") }
+}
+
+fn undo_json_num(v: std.json.Value, key: str) -> Option<f64> {
+    if v.get_view(key) is .Some(x) {
+        if x.as_f64() is .Some(n) { return .Some(n) }
+        if x.as_i64() is .Some(n) { return .Some(n.to_f64()) }
+        if x.as_u64() is .Some(n) { return .Some(n.to_f64()) }
+    }
+    .None
+}
+
+fn read_undo_state(path: str) -> Option<LastActionRecord> needs { std.sys.Fs } {
+    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    if !exists { return .None }
+    let st: std.sys.Stat = try { std.sys.Fs.lstat(path.clone())? } catch { std.sys.IoError { .. } => return .None }
+    if st.kind != .File { return .None }
+    let text: str = try { std.sys.Fs.read_text(path.clone())? } catch { std.sys.IoError { .. } => return .None, std.Malformed { .. } => return .None }
+    let v: std.json.Value = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .None }
+    let dx: f64 = undo_json_num(v, "dx") ?? 0.0
+    let dy: f64 = undo_json_num(v, "dy") ?? 0.0
+    let px: Option<f64> = if undo_json_num(v, "x") is .Some(n) { .Some(n) } else { .None }
+    let py: Option<f64> = if undo_json_num(v, "y") is .Some(n) { .Some(n) } else { .None }
+    let view_val: std.json.Value = match v.get_view("view") {
+        .Some(vv) => vv.to_owned(),
+        .None => return .None,
+    }
+    let vx: f64 = undo_json_num(view_val, "x") ?? 0.0
+    let vy: f64 = undo_json_num(view_val, "y") ?? 0.0
+    let vw: f64 = undo_json_num(view_val, "width") ?? 0.0
+    let vh: f64 = undo_json_num(view_val, "height") ?? 0.0
+    if vw <= 0.0 || vh <= 0.0 { return .None }
+    let view: Region = Region { x: vx, y: vy, width: vw, height: vh }
+    let sc: ScrollUndo = ScrollUndo { x: px, y: py, dx, dy, view }
+    .Some(LastActionRecord {
+        kind: "scroll".clone(),
+        description: "scroll(${dx.round().to_i64()},${dy.round().to_i64()})".clone(),
+        undoable: true,
+        scroll: .Some(sc),
+    })
+}
+
+pub fn Driver.load_last_action(mut d: Driver) needs { std.sys.Fs } {
+    if d.last_action is .Some(_) || d.undo_path.is_empty() { return () }
+    d.last_action = read_undo_state(d.undo_path.clone())
+}
+
+pub fn Driver.undo_status(mut d: Driver) -> (bool, str) needs { std.sys.Fs } {
+    d.load_last_action()
+    match d.last_action.clone() {
+        .Some(rec) => {
+            let usable: bool = rec.undoable && rec.kind == "scroll"
+            (usable, rec.description.clone())
+        },
+        .None => (false, "none".clone()),
+    }
+}
+
+/// Clear the tracked undo record (memory + persisted state). No input is sent.
+pub fn Driver.clear_undo(mut d: Driver) needs { std.sys.Fs } {
+    d.last_action = .None
+    remove_undo_file(d.undo_path.clone())
+}
+
+/// Reverse the last scroll action at its original location. Only the most
+/// recent input action is eligible, and only when it was a scroll; clicks,
+/// typing and key presses cannot be generically undone.
+pub fn Driver.undo_last(mut d: Driver) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput } fails { ToolError } {
+    if d.guide_only { fail tool_error("guide-only mode rejects undo input actions") }
+    d.load_last_action()
+    let rec: LastActionRecord = match d.last_action.clone() {
+        .Some(r) => r,
+        .None => fail tool_error("nothing to undo (only the last scroll action is reversible)"),
+    }
+    if !rec.undoable || rec.kind != "scroll" || rec.scroll is .None {
+        fail tool_error("cannot undo last ${rec.kind} action (${rec.description}); only the last scroll is reversible")
+    }
+    let sc: ScrollUndo = rec.scroll ?? ScrollUndo { x: .None, y: .None, dx: 0.0, dy: 0.0, view: d.view }
+    if sc.dx == 0.0 && sc.dy == 0.0 {
+        fail tool_error("last scroll had zero delta; nothing to undo")
+    }
+    let inverse: Action = inverse_scroll_action(sc)
+    backend_execute(d.info, sc.view, inverse.clone())?
+    d.last_action = .None
+    remove_undo_file(d.undo_path.clone())
+    let before: str = scroll_text(sc)
+    let after: str = "scroll(${(-sc.dx).round().to_i64()},${(-sc.dy).round().to_i64()})".clone()
+    "undid ${before} with ${after}".clone()
 }
 
 pub fn Driver.annotate(mut d: Driver, shapes: Vec<Action>) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { ToolError } {
@@ -126,6 +396,15 @@ pub fn Driver.status_json(d: Driver) -> str {
     w.field_bool("dry_run_default", d.dry_run)
     w.field_bool("has_view", d.has_view)
     w.field_str("provider", d.provider_line)
+    w.field_u64("redaction_regions", d.redact_regions.len())
+    w.field_str("redaction_mode", d.redact_mode.name())
+    w.field_bool("audit_log_enabled", !d.audit_log.is_empty())
+    w.field_bool("secret_safety", true)
+    w.field_array("warnings") { mut w =>
+        for i in 0..d.warnings.len() {
+            if d.warnings.get_cloned(i) is .Some(t) { w.str(t) }
+        }
+    }
     w.field_array("notes") { mut w =>
         for i in 0..d.info.notes.len() {
             if d.info.notes.get_cloned(i) is .Some(t) { w.str(t) }
@@ -181,5 +460,11 @@ priv fn driver_new_fake(allow_live: bool, guide_only: bool, dry_run: bool, scree
         overlay_override: "",
         provider_line: "not configured",
         session_start_ns: wall_ns_u64(),
+        redact_regions: [],
+        redact_mode: .Solid,
+        audit_log: "",
+        undo_path: "",
+        last_action: .None,
+        warnings: [],
     }
 }

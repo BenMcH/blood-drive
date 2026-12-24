@@ -29,6 +29,13 @@ pub enum Approval {
     Auto,
 }
 
+/// Screenshot redaction mode for configured pixel rectangles.
+@derive(Copy, Eq, Show)
+pub enum RedactMode {
+    Solid,
+    Blur,
+}
+
 @derive(Copy, Show)
 pub struct Region {
     pub x: f64,
@@ -62,6 +69,9 @@ pub struct Config {
     pub overlay_override: str,
     pub allow_live_mcp: bool,
     pub screen_region: Option<Region>,
+    pub redact_regions: Vec<Region>,
+    pub redact_mode: RedactMode,
+    pub audit_log: str,
     pub state_dir: str,
 }
 
@@ -95,6 +105,18 @@ pub fn Approval.name(a: Approval) -> str {
         .Smart => "smart",
         .Auto => "auto",
     }
+}
+
+pub fn RedactMode.name(m: RedactMode) -> str {
+    match m {
+        .Solid => "solid",
+        .Blur => "blur",
+    }
+}
+
+pub fn parse_redact_mode(text: str) -> Option<RedactMode> {
+    let t: str = std.text.lower(text.trim())
+    if t == "solid" || t == "black" || t == "opaque" { .Some(.Solid) } else if t == "blur" { .Some(.Blur) } else { .None }
 }
 
 pub fn parse_approval(text: str) -> Option<Approval> {
@@ -167,12 +189,40 @@ pub fn parse_env_text(text: str) -> Vec<(str, str)> {
     out
 }
 
-fn load_env_file(path: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+fn load_env_file(path: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { BadInput } {
     if path.is_empty() { return [] }
-    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
-    if !exists { return [] }
+    let st: std.sys.Stat = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return [] }
+    match st.kind {
+        .Symlink => fail BadInput { message: "refusing symlinked env/secret file: ${path}" },
+        .File => (),
+        _ => fail BadInput { message: "refusing non-regular env/secret file: ${path}" },
+    }
     let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
     if text is .Some(t) { parse_env_text(t) } else { [] }
+}
+
+/// Read `.env`/BLOOD_DRIVE_ENV_FILE for read-only detection paths. Invalid or
+/// symlinked files are ignored here; doctor reports them as warnings.
+pub fn env_file_entries_soft() -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let env_file: str = if std.sys.Env.var("BLOOD_DRIVE_ENV_FILE") is .Some(p) && !p.trim().is_empty() { p.trim().clone() } else { ".env".clone() }
+    try { load_env_file(env_file)? } catch { BadInput { .. } => [] }
+}
+
+/// Parse the redaction/audit runtime settings from process env > .env.
+pub fn runtime_redaction_settings() -> (Vec<Region>, RedactMode, str) needs { std.sys.Env, std.sys.Fs } fails { BadInput } {
+    let entries: Vec<(str, str)> = env_file_entries_soft()
+    let redact_text: str = setting_or(entries, "BLOOD_DRIVE_REDACT_REGIONS", "")
+    let regions: Vec<Region> = if redact_text.trim().is_empty() {
+        []
+    } else if parse_redact_regions(redact_text.clone()) is .Some(rs) {
+        rs
+    } else {
+        fail BadInput { message: "invalid BLOOD_DRIVE_REDACT_REGIONS (want x,y,width,height;x,y,width,height)" }
+    }
+    let mode_text: str = setting_or(entries, "BLOOD_DRIVE_REDACT_MODE", "solid")
+    let mode: RedactMode = parse_redact_mode(mode_text.clone()) ?? fail BadInput { message: "invalid BLOOD_DRIVE_REDACT_MODE: ${mode_text} (want solid|blur)" }
+    let audit_log: str = setting_or(entries, "BLOOD_DRIVE_AUDIT_LOG", "").trim().clone()
+    (regions, mode, audit_log)
 }
 
 fn resolve_provider(entries: Vec<(str, str)>, provider_arg: str) -> ProviderKind needs { std.sys.Env } fails { BadInput } {
@@ -380,6 +430,34 @@ pub fn parse_region(text: str) -> Option<Region> {
     .None
 }
 
+/// Parse one redaction rectangle: non-negative x/y and positive width/height.
+pub fn parse_redact_region(text: str) -> Option<Region> {
+    if parse_region(text) is .Some(r) {
+        if r.x >= 0.0 && r.y >= 0.0 && r.width > 0.0 && r.height > 0.0 {
+            return .Some(r)
+        }
+    }
+    .None
+}
+
+/// Parse `x,y,w,h;x,y,w,h` redaction rectangles. Empty text yields an empty
+/// list (no redaction); any malformed segment yields None.
+pub fn parse_redact_regions(text: str) -> Option<Vec<Region>> {
+    let trimmed: str = text.trim().clone()
+    let out: Vec<Region> = []
+    if trimmed.is_empty() { return .Some(out) }
+    for raw in trimmed.split(";") {
+        let part: str = raw.trim().clone()
+        if part.is_empty() { continue }
+        if parse_redact_region(part) is .Some(r) {
+            out.push(r)
+        } else {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
 fn env_u64(entries: Vec<(str, str)>, name: str, fallback: u64) -> u64 needs { std.sys.Env } {
     if setting(entries, name) is .Some(v) {
         try { std.num.parse_u64(v.trim())? } catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
@@ -394,7 +472,7 @@ fn env_bool(entries: Vec<(str, str)>, name: str, fallback: bool) -> bool needs {
 /// `provider_arg`, `model_arg`, `base_arg`, `style_arg` are CLI overrides ("" = unset).
 pub fn load_config(provider_arg: str, model_arg: str, base_arg: str, style_arg: str) -> Config needs { std.sys.Env, std.sys.Fs } fails { BadInput } {
     let env_file: str = if std.sys.Env.var("BLOOD_DRIVE_ENV_FILE") is .Some(p) && !p.trim().is_empty() { p } else { ".env" }
-    let entries: Vec<(str, str)> = load_env_file(env_file)
+    let entries: Vec<(str, str)> = load_env_file(env_file)?
     let kind: ProviderKind = resolve_provider(entries, provider_arg)?
     let provider: ProviderConfig = provider_defaults(kind, entries, model_arg, "", style_arg)?
     if !base_arg.is_empty() { provider.base_url = base_arg.trim().clone() }
@@ -420,6 +498,17 @@ pub fn load_config(provider_arg: str, model_arg: str, base_arg: str, style_arg: 
     let screen_region: Option<Region> = if region_text.is_empty() { .None } else {
         if parse_region(region_text) is .Some(r) { .Some(r) } else { fail BadInput { message: "invalid BLOOD_DRIVE_REGION (want x,y,width,height)" } }
     }
+    let redact_text: str = setting_or(entries, "BLOOD_DRIVE_REDACT_REGIONS", "")
+    let redact_regions: Vec<Region> = if redact_text.trim().is_empty() {
+        []
+    } else if parse_redact_regions(redact_text.clone()) is .Some(rs) {
+        rs
+    } else {
+        fail BadInput { message: "invalid BLOOD_DRIVE_REDACT_REGIONS (want x,y,width,height;x,y,width,height)" }
+    }
+    let redact_mode_text: str = setting_or(entries, "BLOOD_DRIVE_REDACT_MODE", "solid")
+    let redact_mode: RedactMode = parse_redact_mode(redact_mode_text.clone()) ?? fail BadInput { message: "invalid BLOOD_DRIVE_REDACT_MODE: ${redact_mode_text} (want solid|blur)" }
+    let audit_log: str = setting_or(entries, "BLOOD_DRIVE_AUDIT_LOG", "").trim().clone()
     Config {
         provider,
         approval,
@@ -435,6 +524,9 @@ pub fn load_config(provider_arg: str, model_arg: str, base_arg: str, style_arg: 
         overlay_override: setting_or(entries, "BLOOD_DRIVE_OVERLAY", ""),
         allow_live_mcp: env_bool(entries, "BLOOD_DRIVE_MCP_ALLOW_LIVE", false),
         screen_region: screen_region,
+        redact_regions: redact_regions,
+        redact_mode: redact_mode,
+        audit_log: audit_log,
         state_dir: setting_or(entries, "BLOOD_DRIVE_STATE_DIR", ".blood-drive"),
     }
 }
@@ -454,4 +546,55 @@ pub fn mask_base_url(url: str) -> str {
         let scheme_end: u64 = if s is .Some(i) { i + 3 } else { 0 }
         "${no_query[0..scheme_end]}***${no_query[at..]}"
     } else { no_query }
+}
+
+/// Check one secret/config file's permissions (POSIX) or type (all platforms).
+pub fn private_file_warning(path: str, label: str) -> Option<str> needs { std.sys.Fs } {
+    let p: str = path.trim().clone()
+    if p.is_empty() { return .None }
+    let st: std.sys.Stat = try { std.sys.Fs.lstat(p.clone())? } catch { std.sys.IoError { .. } => return .None }
+    match st.kind {
+        .Symlink => .Some("${label} ${p} is a symlink; secret/config symlinks are refused"),
+        .File => {
+            if std.os.windows() {
+                .None
+            } else if (st.mode & 0o077u16) != 0u16 {
+                .Some("${label} ${p} is group/world accessible; run chmod 600 ${p}")
+            } else {
+                .None
+            }
+        },
+        _ => .Some("${label} ${p} is not a regular file"),
+    }
+}
+
+/// Non-fatal startup/doctor warnings for secret/config files.
+pub fn permission_warnings() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    let env_override: str = std.sys.Env.var("BLOOD_DRIVE_ENV_FILE") ?? ""
+    if !env_override.trim().is_empty() {
+        if private_file_warning(env_override.trim().clone(), "env file") is .Some(w) { out.push(w) }
+    } else {
+        if private_file_warning(".env".clone(), ".env") is .Some(w) { out.push(w) }
+    }
+    let config_path: str = std.sys.Env.var("BLOOD_DRIVE_CONFIG") ?? ""
+    if !config_path.trim().is_empty() {
+        if private_file_warning(config_path.trim().clone(), "config file") is .Some(w) { out.push(w) }
+    }
+    let env_entries: Vec<(str, str)> = env_file_entries_soft()
+    let audit_path: str = if std.sys.Env.var("BLOOD_DRIVE_AUDIT_LOG") is .Some(v) {
+        v
+    } else {
+        lookup_env_file(env_entries, "BLOOD_DRIVE_AUDIT_LOG") ?? ""
+    };
+    if !audit_path.trim().is_empty() {
+        if private_file_warning(audit_path.trim().clone(), "audit log") is .Some(w) { out.push(w) }
+    }
+    out
+}
+
+/// State directory setting (process env > .env > default).
+pub fn state_dir_setting() -> str needs { std.sys.Env, std.sys.Fs } {
+    let entries: Vec<(str, str)> = env_file_entries_soft()
+    setting_or(entries, "BLOOD_DRIVE_STATE_DIR", ".blood-drive")
 }

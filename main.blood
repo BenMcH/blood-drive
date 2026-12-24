@@ -36,12 +36,37 @@ fn region_from_env() -> Option<Region> needs { std.sys.Env } {
     if text.trim().is_empty() { .None } else { parse_region(text) }
 }
 
-fn detection_driver(allow_live: bool, dry_run: bool) -> Driver needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+fn check_env_file_not_symlink() -> () needs { std.sys.Env, std.sys.Fs } fails { BadInput } {
+    let env_file: str = if std.sys.Env.var("BLOOD_DRIVE_ENV_FILE") is .Some(p) && !p.trim().is_empty() { p.trim().clone() } else { ".env".clone() }
+    let st: std.sys.Stat = try { std.sys.Fs.lstat(env_file.clone())? } catch { std.sys.IoError { .. } => return () }
+    match st.kind {
+        .Symlink => fail BadInput { message: "refusing symlinked env/secret file: ${env_file}" },
+        .File => (),
+        _ => fail BadInput { message: "refusing non-regular env/secret file: ${env_file}" },
+    }
+}
+
+fn detection_driver_opts(allow_live: bool, dry_run: bool, reject_symlink_env: bool) -> Driver needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { BadInput } {
+    if reject_symlink_env { check_env_file_not_symlink()? }
     let capture: str = env_or("BLOOD_DRIVE_CAPTURE", "")
     let input: str = env_or("BLOOD_DRIVE_INPUT", "")
     let overlay: str = env_or("BLOOD_DRIVE_OVERLAY", "")
     let guide_only: bool = env_flag("BLOOD_DRIVE_GUIDE_ONLY")
-    driver_new(allow_live, guide_only, dry_run, region_from_env(), capture, input, overlay, config_summary())
+    let redaction: (Vec<Region>, RedactMode, str) = runtime_redaction_settings()?
+    let regions: Vec<Region> = redaction.0
+    let mode: RedactMode = redaction.1
+    let audit_log: str = redaction.2
+    let d: Driver = driver_new(allow_live, guide_only, dry_run, region_from_env(), capture, input, overlay, config_summary())
+    d.redact_regions = regions
+    d.redact_mode = mode
+    d.audit_log = audit_log
+    d.undo_path = undo_state_path(state_dir_setting())
+    d.warnings = permission_warnings()
+    d
+}
+
+fn detection_driver(allow_live: bool, dry_run: bool) -> Driver needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { BadInput } {
+    detection_driver_opts(allow_live, dry_run, true)?
 }
 
 fn cmd_doctor(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
@@ -52,7 +77,7 @@ fn cmd_doctor(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs,
         if a == "--json" { json = true } else if a == "--help" || a == "-h" { outln("usage: blood-drive doctor [--json]"); return 0 } else { errln("unknown doctor option: ${a}"); return 2 }
         i += 1
     }
-    let d: Driver = detection_driver(false, true)
+    let d: Driver = try { detection_driver_opts(false, true, false)? } catch { BadInput { message } => { errln("config error: ${message}"); return 2 } }
     if json {
         outln(d.status_json())
     } else {
@@ -65,8 +90,22 @@ fn cmd_doctor(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs,
         outln("tools: ${d.info.tools_text()}")
         outln("provider: ${d.provider_line}")
         outln("live-allowed: ${d.allow_live}  guide-only: ${d.guide_only}")
+        if d.redact_regions.is_empty() {
+            outln("redaction: disabled (no regions configured)")
+        } else {
+            outln("redaction: ${d.redact_regions.len()} region(s) mode=${d.redact_mode.name()}")
+        }
+        if d.audit_log.is_empty() {
+            outln("audit log: disabled")
+        } else {
+            outln("audit log: enabled at ${d.audit_log}")
+        }
+        outln("secret safety: enabled (secret-like typed text needs explicit approval or is refused; logs redacted)")
         for i in 0..d.info.notes.len() {
             if d.info.notes.get_cloned(i) is .Some(n) { outln("note: ${n}") }
+        }
+        for i in 0..d.warnings.len() {
+            if d.warnings.get_cloned(i) is .Some(w) { outln("warning: ${w}") }
         }
     }
     0
@@ -89,8 +128,9 @@ fn cmd_observe(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs
         }
         i += 1
     }
-    let d: Driver = detection_driver(false, true)
+    let d: Driver = try { detection_driver(false, true)? } catch { BadInput { message } => { errln("config error: ${message}"); return 2 } }
     let obs: Observation = try { d.observe()? } catch { ToolError { message } => { errln("observe failed: ${message}"); return 1 } }
+    let _ = audit_try(d.audit_log.clone(), "observe", 0u64, d.provider_line.clone(), "", "capture ${obs.width}x${obs.height}", "ok", "", 0u64, 0u64)
     if !out_path.is_empty() {
         let _ = try { std.sys.Fs.write(out_path, obs.png)? } catch { std.sys.IoError { .. } => { errln("could not write ${out_path}"); return 1 } }
     }
@@ -172,12 +212,20 @@ fn cmd_act_json(args: Vec<str>, start: u64, annotations_only: bool) -> u8 needs 
             }
         }
     }
-    let d: Driver = detection_driver(true, false)
+    let d: Driver = try { detection_driver(true, false)? } catch { BadInput { message } => { errln("config error: ${message}"); return 2 } }
     if d.guide_only && !annotations_only {
         for a in parsed { if is_input_action(a) { errln("guide-only mode rejects input actions"); return 1 } }
     }
+    if live && !annotations_only {
+        for a in parsed {
+            if action_types_secret(a.clone()) {
+                errln("refusing secret-like typed text in live CLI actions; use agent approval for explicit confirmation")
+                return 1
+            }
+        }
+    }
     if !live && !annotations_only {
-        outln("dry-run: ${describe_actions(parsed)}")
+        outln("dry-run: ${describe_actions_redacted(parsed)}")
         return 0
     }
     let res: Option<str> = try {
@@ -212,7 +260,7 @@ fn cmd_stop(args: Vec<str>, start: u64) -> u8 needs { std.sys.Process, std.sys.F
     }
     let failure: Option<str> = try {
         stop_write_request()?
-        let d: Driver = detection_driver(false, true)
+        let d: Driver = try { detection_driver(false, true)? } catch { BadInput { message } => { errln("config error: ${message}"); return 2 } }
         stop_cleanup(d.info)?
         Option.None
     } catch { ToolError { message } => Option.Some(message) }
@@ -260,14 +308,71 @@ fn cmd_ax(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std
 
 fn cmd_mcp(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput, http.Client } {
     let allow_live: bool = env_flag("BLOOD_DRIVE_MCP_ALLOW_LIVE")
+    let regions: Vec<Region> = []
+    let mode_opt: Option<RedactMode> = .None
+    let audit_opt: Option<str> = .None
     let i: u64 = start
     while i < args.len() {
         let a: str = args.get_cloned(i) ?? ""
-        if a == "--allow-live" { allow_live = true } else if a == "--help" || a == "-h" { outln("usage: blood-drive mcp [--allow-live]"); return 0 } else { errln("unknown mcp option: ${a}"); return 2 }
+        if a == "--allow-live" {
+            allow_live = true
+        } else if a == "--redact" || a == "--redact-mode" || a == "--audit" {
+            if i + 1u64 >= args.len() { errln("missing value for ${a}"); return 2 }
+            i += 1
+            let v: str = args.get_cloned(i) ?? ""
+            if a == "--redact" {
+                if parse_redact_region(v.clone()) is .Some(r) { regions.push(r) } else { errln("invalid --redact region: ${v} (want x,y,w,h)"); return 2 }
+            } else if a == "--redact-mode" {
+                if parse_redact_mode(v.clone()) is .Some(m) { mode_opt = .Some(m) } else { errln("invalid --redact-mode: ${v} (want solid|blur)"); return 2 }
+            } else {
+                audit_opt = .Some(v.trim().clone())
+            }
+        } else if a == "--help" || a == "-h" {
+            outln("usage: blood-drive mcp [--allow-live] [--redact X,Y,W,H]... [--redact-mode solid|blur] [--audit PATH]")
+            return 0
+        } else {
+            errln("unknown mcp option: ${a}")
+            return 2
+        }
         i += 1
     }
-    let d: Driver = detection_driver(allow_live, false)
+    let d: Driver = try { detection_driver(allow_live, false)? } catch { BadInput { message } => { errln("config error: ${message}"); return 2 } }
+    if mode_opt is .Some(m) { d.redact_mode = m }
+    if !regions.is_empty() { d.redact_regions = regions }
+    if audit_opt is .Some(p) { d.audit_log = p }
+    if !d.audit_log.is_empty() {
+        let ok: bool = try { audit_init(d.audit_log.clone())?; true } catch { ToolError { message } => { errln("audit log error: ${message}"); false } }
+        if !ok { return 2 }
+    }
     run_stdio_mcp(mut d)
+}
+
+fn cmd_undo(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput } {
+    let clear: bool = false
+    let i: u64 = start
+    while i < args.len() {
+        let a: str = args.get_cloned(i) ?? ""
+        if a == "--clear" {
+            clear = true
+        } else if a == "--help" || a == "-h" {
+            outln("usage: blood-drive undo [--clear]")
+            return 0
+        } else {
+            errln("unknown undo option: ${a}")
+            return 2
+        }
+        i += 1
+    }
+    let d: Driver = try { detection_driver(true, false)? } catch { BadInput { message } => { errln("config error: ${message}"); return 2 } }
+    if clear {
+        d.clear_undo()
+        outln("undo record cleared")
+        return 0
+    }
+    let result: str = try { d.undo_last()? } catch { ToolError { message } => { errln("undo failed: ${message}"); return 1 } }
+    outln(result.clone())
+    let _ = audit_try(d.audit_log.clone(), "action", 0u64, d.provider_line.clone(), "", result.clone(), "executed", "", 0u64, 0u64)
+    0
 }
 
 fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, http.Client, LinuxInput } {
@@ -286,8 +391,13 @@ fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proce
         return 0
     }
     if cmd == "doctor" { return cmd_doctor(args, 1) }
+    let start_warnings: Vec<str> = permission_warnings()
+    for wi in 0..start_warnings.len() {
+        if start_warnings.get_cloned(wi) is .Some(w) { errln("warning: ${w}") }
+    }
     if cmd == "mcp" { return cmd_mcp(args, 1) }
     if cmd == "observe" || cmd == "screenshot" { return cmd_observe(args, 1) }
+    if cmd == "undo" { return cmd_undo(args, 1) }
     if cmd == "ax" { return cmd_ax(args, 1) }
     if cmd == "stop" { return cmd_stop(args, 1) }
     if cmd == "act" { return cmd_act_json(args, 1, false) }
@@ -295,7 +405,7 @@ fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proce
     if cmd == "agent" {
         return agent_cli(args, 1)
     }
-    let d: Driver = detection_driver(true, false)
+    let d: Driver = try { detection_driver(true, false)? } catch { BadInput { message } => { errln("config error: ${message}"); return 2 } }
     if cmd == "move" || cmd == "mousemove" {
         if args.len() < 3 { errln("usage: blood-drive move X Y"); return 2 }
         let x: f64 = need_num(args, 1, "X") ?? { errln("invalid X"); return 2 }

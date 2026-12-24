@@ -44,7 +44,7 @@ safety floor, user takeover, and guide-only rules always apply.
 Implemented tools registered by `tools/list`:
 
 - `desktop_status`, `desktop_observe`, `desktop_annotate`, `desktop_act`,
-  `desktop_stop`, `desktop_locate`, `desktop_verify`.
+  `desktop_undo`, `desktop_stop`, `desktop_locate`, `desktop_verify`.
 
 Still planned and **not registered** by this build: `agent_run`, `agent_poll`
 (async autonomous loops) and the loopback desktop bridge.
@@ -55,6 +55,7 @@ Still planned and **not registered** by this build: `agent_run`, `agent_poll`
 | `desktop_observe` | MVP | Capture the active/shared desktop area or load a supplied image; optional local OCR (`include_ocr`, `ocr_lang`); returns an MCP image block plus JSON metadata and OCR boxes. |
 | `desktop_annotate` | MVP | Draw click-through annotations (`mark`, `arrow`, `draw`, on-screen text via `overlay_text`/`caption`/`say_overlay`, `clear`) on the persistent desktop overlay without clicking or typing. Annotations accumulate across calls and support per-shape `ttl_ms`/`duration_ms`; `clear` clears immediately. Dry-run by default; `live:true` needed to draw. |
 | `desktop_act` | MVP | Validate and optionally execute desktop input (`move`, `click`, `double_click`, `right_click`, `drag`, `scroll`, `type`, `key`, `wait`) in pixel coordinates for the current view. Dry-run by default (`live:false`). |
+| `desktop_undo` | MVP | Dry-run report or (`live:true`) reverse the most recent scroll action at its stored view/location. Only the last scroll is reversible; `clear:true` discards the undo record without injecting input. Follows live opt-in + guide-only rules. |
 | `desktop_stop` | MVP | Immediately cancel pending MCP calls and agent tasks, stop input dispatch, and clear overlays. |
 | `desktop_locate` | Implemented | Locate one UI target with the configured vision model; returns validated JSON with pixel bbox/center and normalized 0..1000 bbox, confidence, description, usage; optional annotation dry-run/live. Never injects input. |
 | `desktop_verify` | Implemented | Read-only visual verification of `expected` outcome against the current/supplied PNG; returns `verified`, `failed`, or `uncertain` with confidence/explanation and optional OCR boxes. Never acts. |
@@ -112,6 +113,21 @@ Still planned and **not registered** by this build: `agent_run`, `agent_poll`
   malformed JSON, truncated replies, refusals, out-of-range boxes, invalid
   verdicts and invalid confidence values; no desktop action or annotation runs
   on invalid output.
+- Images: `image_url` must be `data:image/(png|jpeg|webp);base64,...` ≤ 10 MiB;
+  `image_path` must be a regular non-symlink file with matching extension and
+  ≤ 10 MiB. Never log data URLs or path contents. When
+  `BLOOD_DRIVE_REDACT_REGIONS` / `--redact` is configured, captured and
+  supplied PNG images are redacted before being returned; redaction failure
+  fails closed. Dimensions/coordinate space do not change.
+- Secret safety floor: `type` actions whose text matches high-confidence
+  secret patterns (`sk-...`, `ghp_...`, private-key blocks, `password=...`,
+  Bearer tokens, Luhn-valid card numbers, etc.) are rejected for `live:true`
+  and redacted in dry-run output/history/audit. The MCP client cannot confirm
+  secrets on the user's behalf. Normal words like "password" do not match.
+- Optional audit log (`BLOOD_DRIVE_AUDIT_LOG` or `--audit PATH`): observe/act/
+  annotate/undo records append redacted JSONL (timestamp, event, provider
+  label, redacted action, status, tokens) with mode `0600` (POSIX), refusing
+  symlinks. Never logs images, prompts, keys or raw typed text.
 
 ### Shared JSON Schema `$defs`
 
@@ -399,6 +415,17 @@ schemas.
     }
   },
   {
+    "name": "desktop_undo",
+    "description": "Undo the most recent reversible desktop action. Only the last scroll action can be reversed at its original location; clicks, typing and key presses are not generically undoable. Dry-run by default; live:true requires server --allow-live and is rejected in guide-only mode. clear:true discards the undo record without injecting input.",
+    "inputSchema": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "live": { "type": "boolean", "default": false },
+        "clear": { "type": "boolean", "default": false }
+      }
+    }
+  },
+  {
     "name": "desktop_stop",
     "description": "Mark the desktop session stopped, cancel pending work, and clear the overlay when clear is true.",
     "inputSchema": {
@@ -543,6 +570,7 @@ schemas.
   `ocr_available:false`, `ocr_note`, and `ocr:[]`.
 - `desktop_act` (dry-run): `{"mode":"dry-run","executed":false,"actions":[...],"description":"...","note":"..."}`.
 - `desktop_act` (live): `{"status":"executed|failed","executed":true,"count":N,"actions":[...]}`; failure returns `isError:true` with `status:"failed"`.
+- `desktop_undo` (dry-run): `{"mode":"dry-run","undoable":true,"action":"scroll(0,3)","note":"..."}`; live: `{"status":"executed","undoable":false,"result":"undid scroll(0,3) with scroll(0,-3)"}`; clear: `{"status":"cleared","undoable":false}`.
 - `desktop_locate`:
   ```json
   {
@@ -685,10 +713,20 @@ blood-drive response:
   `desktop_stop` are non-actuating.
 - **Approval**: live input must pass host approval policy (`always` default;
   optional `smart`/`turbo` only if enabled by host; safety floor is
-  unwaivable and blocks secrets/password fields, destructive/payment/publish/
-  terminal actions, multiline typing, dangerous keys, protected regions,
-  stale targets). The model/MCP cannot approve its own action; `live` is only
-  an opt-in request, not approval.
+  unwaivable and blocks secret-like typed text, dangerous keys, destructive/
+  payment/publish/terminal actions, multiline typing and protected regions).
+  Secret-like `type` text is rejected in MCP live calls (no interactive
+  confirmation path), redacted in dry-run output/audit, and under agent
+  `ask`/`smart` requires explicit confirmation with a redacted description
+  (auto mode refuses). The model/MCP cannot approve its own action; `live` is
+  only an opt-in request, not approval. See `docs/SAFETY.md` for patterns and
+  false-positive/negative limits.
+- **Redaction/audit**: configured redaction rectangles apply before screenshots
+  leave the process (agent provider calls and `desktop_observe` results,
+  including supplied `image_path`/`image_url`); dimensions/coords stay
+  unchanged. Optional audit logs store only redacted action/step metadata.
+  `desktop_undo` only reverses the last scroll; clicks/typing/keys cannot be
+  generically undone. Details in `docs/SAFETY.md`.
 - **Guide-only**: only annotations (`mark`, `arrow`, `draw`,
   `overlay_text`/`caption`, `clear`) and wait/status/observe are allowed; any
   input action is rejected before dispatch.

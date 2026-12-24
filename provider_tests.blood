@@ -24,6 +24,9 @@ fn test_cfg() -> Config {
         overlay_override: "",
         allow_live_mcp: false,
         screen_region: .None,
+        redact_regions: [],
+        redact_mode: .Solid,
+        audit_log: "",
         state_dir: ".blood-drive",
     }
 }

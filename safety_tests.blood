@@ -1,0 +1,480 @@
+namespace blood_drive
+
+fn st_parse(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null }
+}
+
+fn st_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+fn st_idx(v: std.json.Value, i: u64) -> std.json.Value {
+    if v.at_view(i) is .Some(x) { x.to_owned() } else { .Null }
+}
+
+fn st_call(line: str, mut d: Driver) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput, http.Client } {
+    let response: str = handle_mcp_line(line, mut d)
+    std.json.Value.parse(response) ?? .Null
+}
+
+fn st_content_text(resp: std.json.Value) -> str {
+    let result: std.json.Value = st_parse(resp, "result")
+    let content: std.json.Value = st_parse(result, "content")
+    for i in 0..content.len() {
+        let item: std.json.Value = st_idx(content, i)
+        if st_str(item, "type") == "text" { return st_str(item, "text") }
+    }
+    ""
+}
+
+fn st_make_pixels(w: u64, h: u64) -> Vec<u8> {
+    let px: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w {
+            px.push(20u8 + (x * 7u64 + y * 11u64).to_u8())
+            px.push(40u8 + (x * 3u64 + y * 5u64).to_u8())
+            px.push(60u8 + (x * 13u64 + y * 2u64).to_u8())
+            px.push(255u8)
+        }
+    }
+    px
+}
+
+fn st_pixel_at(px: [u8], w: u64, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let idx: u64 = (y * w + x) * 4u64
+    (px[idx], px[idx + 1u64], px[idx + 2u64], px[idx + 3u64])
+}
+
+fn st_write_mode(path: str, mode: u32) needs { std.sys.Fs } fails { ToolError } {
+    let op: std.path.OsPath = std.path.OsPath.from_str(path.clone())
+    let fd: std.os.Fd = try { std.sys.Fs.open_mode_os(op, .Truncate, mode)? } catch { std.sys.IoError { .. } => fail tool_error("could not open ${path}") }
+    let ok: bool = try {
+        std.sys.Fs.write_all(fd, [65u8])?
+        std.sys.set_file_mode(fd, mode)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    std.sys.close_quiet(move fd)
+    if !ok { fail tool_error("could not write ${path}") }
+}
+
+test "safety redaction region and mode parsing" {
+    let one: Region = parse_redact_region("10,20,300,400") ?? Region { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }
+    assert one.x == 10.0 && one.y == 20.0 && one.width == 300.0 && one.height == 400.0
+    assert parse_redact_region("-1,0,5,5") is .None
+    assert parse_redact_region("0,0,0,5") is .None
+    assert parse_redact_region("nope") is .None
+    assert parse_redact_regions("").is_some()
+    let empty_regions: Vec<Region> = parse_redact_regions("") ?? []
+    assert empty_regions.len() == 0u64
+    let multi: Vec<Region> = parse_redact_regions(" 1,2,3,4 ; 10, 20, 30, 40 ") ?? []
+    assert multi.len() == 2
+    let r1: Region = multi.get_cloned(1) ?? Region { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+    assert r1.x == 10.0 && r1.width == 30.0
+    assert parse_redact_regions("1,2,3,4;;") is .Some
+    assert parse_redact_regions("1,2,3,4;bad") is .None
+    assert parse_redact_mode("solid") == .Some(.Solid)
+    assert parse_redact_mode("BLUR") == .Some(.Blur)
+    assert parse_redact_mode("mosaic") is .None
+    assert RedactMode.Solid.name() == "solid"
+}
+
+test "safety looks_like_secret detects high-confidence patterns" {
+    assert looks_like_secret("sk-proj-abcdefgh12345678")
+    assert looks_like_secret("export OPENAI_API_KEY=sk-1234567890abcdef")
+    assert looks_like_secret("ghp_abcdefghijklmnopqrstuvwxyz0123456789")
+    assert looks_like_secret("github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz")
+    assert looks_like_secret("AKIAIOSFODNN7EXAMPLE")
+    assert looks_like_secret("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----")
+    assert looks_like_secret("password=hunter2")
+    assert looks_like_secret("api_key: 'supersecretvalue'")
+    assert looks_like_secret("Authorization: Bearer abcdefghijklmnop")
+    assert looks_like_secret("card 4111 1111 1111 1111")
+    assert looks_like_secret("data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==")
+    assert !looks_like_secret("password")
+    assert !looks_like_secret("Enter your password in the password field")
+    assert !looks_like_secret("type the password field")
+    assert !looks_like_secret("task-list is open")
+    assert !looks_like_secret("sk-short")
+    assert !looks_like_secret("AKIA1234")
+    assert !looks_like_secret("hello world")
+    assert !looks_like_secret("1234567890123")
+}
+
+test "safety redaction descriptions hide secrets in history and MCP" {
+    let secret_typed: Action = Action.TypeText { text: "sk-abcdefgh12345678".clone() }
+    assert action_types_secret(secret_typed.clone())
+    let desc: str = redact_description(secret_typed)
+    assert desc.contains("redacted")
+    assert !desc.contains("sk-abcdefgh")
+    let normal: Action = Action.TypeText { text: "hello world".clone() }
+    assert redact_description(normal) == "type(\"hello world\")"
+    assert !action_types_secret(Action.Click { x: 1.0, y: 2.0, button: .Left, count: 1 })
+    let done_secret: Action = Action.Done { text: "token=supersecretvalue".clone() }
+    assert redact_description(done_secret).contains("redacted")
+    assert !redact_description(done_secret).contains("supersecretvalue")
+    let label_secret: Action = Action.Mark { x: 5.0, y: 6.0, label: "password=hunter2", color: "blue".clone() }
+    assert !redact_description(label_secret).contains("hunter2")
+    let multi: str = describe_actions_redacted([Action.TypeText { text: "password=topsecret".clone() }, Action.Done { text: "ok".clone() }])
+    assert multi.contains("redacted")
+    assert !multi.contains("topsecret")
+    assert multi.contains("done(\"ok\")")
+    let redtxt: str = redact_text("body password=hunter2 and sk-abcdefgh12345678 done")
+    assert !redtxt.contains("hunter2")
+    assert !redtxt.contains("sk-abcdefgh")
+    assert redtxt.contains("password=[redacted]")
+    let urltxt: str = redact_text("img=data:image/png;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA end")
+    assert urltxt.contains("[data-url redacted]")
+    assert !urltxt.contains("AAAAAAAAAAAA")
+    let long_b64: str = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ejAxMjM0NTY3ODlBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWg=="
+    let b64_red: str = redact_text("payload ${long_b64} end")
+    assert b64_red.contains("[base64 redacted]")
+    assert !b64_red.contains("QUJDREVGR0hJ")
+    let provider_snippet: str = snippet("error with sk-abcdefgh12345678 and password=secret", 200u64)
+    assert !provider_snippet.contains("sk-abcdefgh")
+    assert !provider_snippet.contains("password=secret")
+}
+
+test "safety PNG decode/encode roundtrip" {
+    let w: u64 = 4u64
+    let h: u64 = 4u64
+    let px: Vec<u8> = st_make_pixels(w, h)
+    let png: Vec<u8> = png_encode_rgba(w.to_u32(), h.to_u32(), px.view_of()) ?? []
+    assert png.len() > 20u64
+    assert png_dimensions(png.clone()) is .Some
+    let decoded: (u32, u32, Vec<u8>) = png_decode_rgba(png.view_of()) ?? (0u32, 0u32, [])
+    assert decoded.0 == 4u32 && decoded.1 == 4u32 && decoded.2.len() == 64u64
+    for i in 0..64u64 {
+        assert decoded.2[i] == px[i]
+    }
+}
+
+test "safety PNG redaction solid, blur, clamping and zero-region no-op" {
+    let w: u64 = 4u64
+    let h: u64 = 4u64
+    let px: Vec<u8> = st_make_pixels(w, h)
+    let png: Vec<u8> = png_encode_rgba(w.to_u32(), h.to_u32(), px.view_of()) ?? []
+    // Zero regions are a byte-for-byte no-op.
+    let same: Vec<u8> = apply_redaction_png(png.clone(), [], .Solid) ?? []
+    assert same.len() == png.len()
+    for i in 0..png.len() {
+        assert same[i] == png[i]
+    }
+    let regions: Vec<Region> = [Region { x: 1.0, y: 1.0, width: 2.0, height: 2.0 }]
+    let red: Vec<u8> = apply_redaction_png(png.clone(), regions.clone(), .Solid) ?? []
+    let decoded: (u32, u32, Vec<u8>) = png_decode_rgba(red.view_of()) ?? (0u32, 0u32, [])
+    assert decoded.0 == 4u32 && decoded.1 == 4u32 && decoded.2.len() == 64u64
+    for y in 0..h {
+        for x in 0..w {
+            let got: (u8, u8, u8, u8) = st_pixel_at(decoded.2.view_of(), w, x, y)
+            let orig: (u8, u8, u8, u8) = st_pixel_at(px.view_of(), w, x, y)
+            let inside: bool = x >= 1u64 && x < 3u64 && y >= 1u64 && y < 3u64
+            if inside {
+                assert got.0 == 0u8 && got.1 == 0u8 && got.2 == 0u8 && got.3 == 255u8
+            } else {
+                assert got.0 == orig.0 && got.1 == orig.1 && got.2 == orig.2 && got.3 == orig.3
+            }
+        }
+    }
+    // Region outside image is ignored; oversized region clamps.
+    let edge: Vec<Region> = [Region { x: 50.0, y: 50.0, width: 10.0, height: 10.0 }, Region { x: 3.0, y: 3.0, width: 100.0, height: 100.0 }]
+    let edge_red: Vec<u8> = apply_redaction_png(png.clone(), edge, .Solid) ?? []
+    let edge_dec: (u32, u32, Vec<u8>) = png_decode_rgba(edge_red.view_of()) ?? (0u32, 0u32, [])
+    let corner: (u8, u8, u8, u8) = st_pixel_at(edge_dec.2.view_of(), w, 3u64, 3u64)
+    assert corner.0 == 0u8 && corner.1 == 0u8 && corner.2 == 0u8 && corner.3 == 255u8
+    let untouched: (u8, u8, u8, u8) = st_pixel_at(edge_dec.2.view_of(), w, 0u64, 0u64)
+    let orig00: (u8, u8, u8, u8) = st_pixel_at(px.view_of(), w, 0u64, 0u64)
+    assert untouched.0 == orig00.0 && untouched.1 == orig00.1 && untouched.2 == orig00.2
+    // Blur preserves size and outside pixels; textured rectangle changes.
+    let blur_regions: Vec<Region> = [Region { x: 0.0, y: 0.0, width: 4.0, height: 4.0 }]
+    let blurred: Vec<u8> = apply_redaction_png(png.clone(), blur_regions, .Blur) ?? []
+    let bdec: (u32, u32, Vec<u8>) = png_decode_rgba(blurred.view_of()) ?? (0u32, 0u32, [])
+    assert bdec.0 == 4u32 && bdec.1 == 4u32 && bdec.2.len() == 64u64
+    let changed: bool = false
+    for i in 0..64u64 { if bdec.2[i] != px[i] { changed = true } }
+    assert changed
+    // Invalid PNG fails cleanly when redaction is requested.
+    let failed: bool = try { let _ = apply_redaction_png([1u8, 2u8, 3u8], regions, .Solid)?; false } catch { ToolError { .. } => true }
+    assert failed
+}
+
+test "safety driver observe redacts capture and preserves geometry" {
+    provide { std.sys.Host } {
+        provide { LinuxInput } {
+            let d: Driver = driver_new_fake(false, false, false, .None)
+            let base: Observation = d.observe() ?? Observation { png: [], width: 0u64, height: 0u64, view: Region { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }, backend: "" }
+            assert base.png == tiny_png()
+            assert base.width == 1280u64 && base.height == 720u64
+            d.redact_regions = [Region { x: 0.0, y: 0.0, width: 1280.0, height: 720.0 }]
+            d.redact_mode = .Solid
+            let red: Observation = d.observe() ?? Observation { png: [], width: 0u64, height: 0u64, view: Region { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }, backend: "" }
+            assert red.width == 1280u64 && red.height == 720u64
+            assert red.view.width == 1280.0 && red.view.height == 720.0
+            let dec: (u32, u32, Vec<u8>) = png_decode_rgba(red.png.view_of()) ?? (0u32, 0u32, [])
+            assert dec.0 == 1u32 && dec.1 == 1u32
+            assert dec.2.len() == 4u64 && dec.2[0] == 0u8 && dec.2[1] == 0u8 && dec.2[2] == 0u8 && dec.2[3] == 255u8
+        }
+    }
+}
+
+test "safety agent provider payload uses redacted image and keeps geometry" {
+    provide { std.sys.Host } {
+        provide { LinuxInput } {
+            let d: Driver = driver_new_fake(false, false, false, .None)
+            d.redact_regions = [Region { x: 0.0, y: 0.0, width: 1280.0, height: 720.0 }]
+            let obs: Observation = d.observe() ?? Observation { png: [], width: 0u64, height: 0u64, view: Region { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }, backend: "" }
+            let cfg: Config = test_cfg()
+            let ctx: str = build_context("goal", 1u64, cfg, obs.view, [], "")
+            let body: str = chat_body_full(cfg.provider.model, "sys", ctx, png_data_url(obs.png.clone()), 1400u64)
+            let v: std.json.Value = std.json.Value.parse(body) ?? .Null
+            let msgs: std.json.Value = st_parse(v, "messages")
+            let content: std.json.Value = st_parse(st_idx(msgs, 1), "content")
+            let img: std.json.Value = st_idx(content, 1)
+            let url: str = st_str(st_parse(img, "image_url"), "url")
+            let b64: str = url[url.find(";base64,")? + 8u64..].trim().clone()
+            let raw: Vec<u8> = std.enc.base64_decode_vec(b64, .Standard) ?? []
+            let dec: (u32, u32, Vec<u8>) = png_decode_rgba(raw.view_of()) ?? (0u32, 0u32, [])
+            assert dec.0 == 1u32 && dec.1 == 1u32
+            assert dec.2[0] == 0u8 && dec.2[1] == 0u8 && dec.2[2] == 0u8
+            let ctx_v: std.json.Value = std.json.Value.parse(ctx) ?? .Null
+            let screen: std.json.Value = st_parse(ctx_v, "screen")
+            assert (st_parse(screen, "width").as_u64() ?? 0u64) == 1280u64
+            assert (st_parse(screen, "height").as_u64() ?? 0u64) == 720u64
+        }
+    }
+}
+
+test "safety MCP observe redacts supplied images and MCP act rejects secrets" {
+    provide { std.sys.Host } {
+        provide { LinuxInput } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let d: Driver = driver_new_fake(true, false, false, .None)
+            let px: Vec<u8> = st_make_pixels(4u64, 4u64)
+            let png: Vec<u8> = png_encode_rgba(4u32, 4u32, px.view_of()) ?? []
+            let b64: str = base64_png(png.clone())
+            d.redact_regions = [Region { x: 0.0, y: 0.0, width: 2.0, height: 2.0 }]
+            let line: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"desktop_observe\",\"arguments\":{\"image_url\":\"data:image/png;base64,${b64}\"}}}"
+            let resp: std.json.Value = st_call(line, mut d)
+            let result: std.json.Value = st_parse(resp, "result")
+            let img: std.json.Value = st_idx(st_parse(result, "content"), 0)
+            assert st_str(img, "type") == "image"
+            let out_b64: str = st_str(img, "data")
+            let out_raw: Vec<u8> = std.enc.base64_decode_vec(out_b64, .Standard) ?? []
+            let dec: (u32, u32, Vec<u8>) = png_decode_rgba(out_raw.view_of()) ?? (0u32, 0u32, [])
+            assert dec.0 == 4u32 && dec.1 == 4u32
+            let p00: (u8, u8, u8, u8) = st_pixel_at(dec.2.view_of(), 4u64, 0u64, 0u64)
+            let p33: (u8, u8, u8, u8) = st_pixel_at(dec.2.view_of(), 4u64, 3u64, 3u64)
+            let o33: (u8, u8, u8, u8) = st_pixel_at(px.view_of(), 4u64, 3u64, 3u64)
+            assert p00.0 == 0u8 && p00.1 == 0u8 && p00.2 == 0u8
+            assert p33.0 == o33.0 && p33.1 == o33.1 && p33.2 == o33.2
+            let meta: std.json.Value = st_idx(st_parse(result, "content"), 1)
+            assert st_str(meta, "type") == "text"
+            assert st_str(meta, "text").contains("\"width\":4")
+
+            let secret_line: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"desktop_act\",\"arguments\":{\"actions\":[{\"name\":\"type\",\"text\":\"sk-abcdefgh12345678\"}],\"live\":false}}}"
+            let dry: std.json.Value = st_call(secret_line, mut d)
+            let dry_text: str = st_content_text(dry)
+            assert dry_text.contains("redacted")
+            assert !dry_text.contains("sk-abcdefgh")
+            let live_line: str = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"desktop_act\",\"arguments\":{\"actions\":[{\"name\":\"type\",\"text\":\"sk-abcdefgh12345678\"}],\"live\":true}}}"
+            let live: std.json.Value = st_call(live_line, mut d)
+            let live_res: std.json.Value = st_parse(live, "result")
+            assert st_parse(live_res, "isError").as_bool() ?? false
+            assert st_content_text(live).contains("secret")
+            assert !st_content_text(live).contains("sk-abcdefgh")
+            // Normal typed text still allowed live.
+            let ok_line: str = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"desktop_act\",\"arguments\":{\"actions\":[{\"name\":\"type\",\"text\":\"hello\"}],\"live\":true}}}"
+            let ok_resp: std.json.Value = st_call(ok_line, mut d)
+            assert st_content_text(ok_resp).contains("executed")
+        }
+        }
+    }
+}
+
+test "safety undo reverses last scroll and clears non-scroll undo" {
+    provide { std.sys.Host } {
+        provide { LinuxInput } {
+            let d: Driver = driver_new_fake(true, false, false, .None)
+            // Nothing to undo initially.
+            let empty_fail: bool = try { let _ = d.undo_last()?; false } catch { ToolError { .. } => true }
+            assert empty_fail
+            d.apply(Action.Scroll { x: .Some(500.0), y: .Some(500.0), dx: 2.0, dy: -3.0 })?
+            let status: (bool, str) = d.undo_status()
+            assert status.0
+            let msg: str = d.undo_last()?
+            assert msg.contains("scroll(2,-3)")
+            assert msg.contains("scroll(-2,3)")
+            assert d.last_action is .None
+            // A click after a scroll makes the last action non-undoable.
+            d.apply(Action.Scroll { x: .None, y: .None, dx: 0.0, dy: 4.0 })?
+            d.apply(Action.Click { x: 10.0, y: 20.0, button: .Left, count: 1 })?
+            let click_fail: bool = try { let _ = d.undo_last()?; false } catch { ToolError { .. } => true }
+            assert click_fail
+        }
+    }
+}
+
+test "safety undo persists private scroll state across drivers" {
+    provide { std.sys.Host } {
+        provide { LinuxInput } {
+            let dir: str = "/tmp/blood-drive-undo-test-${std.sys.Clock.now()}"
+            let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Fs.create_dir_mode(dir.clone(), 0o700u32)?
+            defer { let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { std.sys.IoError { .. } => false } }
+            let path: str = undo_state_path(dir.clone())
+            let d1: Driver = driver_new_fake(true, false, false, .None)
+            d1.undo_path = path.clone()
+            d1.apply(Action.Scroll { x: .Some(100.0), y: .Some(200.0), dx: 1.0, dy: 5.0 })?
+            let st: std.sys.Stat = std.sys.Fs.lstat(path.clone())?
+            assert st.kind == .File
+            if !std.os.windows() { assert (st.mode & 0o077u16) == 0u16 }
+            let d2: Driver = driver_new_fake(true, false, false, .None)
+            d2.undo_path = path.clone()
+            let status: (bool, str) = d2.undo_status()
+            assert status.0
+            let msg: str = d2.undo_last()?
+            assert msg.contains("scroll(-1,-5)")
+            let gone: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => true }
+            assert !gone
+            // clear_undo is a non-input operation that removes state.
+            let d3: Driver = driver_new_fake(true, false, false, .None)
+            d3.undo_path = path.clone()
+            d3.apply(Action.Scroll { x: .None, y: .None, dx: 0.0, dy: 2.0 })?
+            d3.clear_undo()
+            assert d3.last_action is .None
+        }
+    }
+}
+
+test "safety MCP desktop_undo dry-run, live, opt-in and clear" {
+    provide { std.sys.Host } {
+        provide { LinuxInput } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let d: Driver = driver_new_fake(false, false, false, .None)
+            d.apply(Action.Scroll { x: .None, y: .None, dx: 0.0, dy: 3.0 })?
+            let dry: std.json.Value = st_call(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_undo","arguments":{}}}"#, mut d)
+            assert st_content_text(dry).contains("dry-run")
+            assert st_content_text(dry).contains("\"undoable\":true")
+            let no_live: std.json.Value = st_call(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_undo","arguments":{"live":true}}}"#, mut d)
+            assert st_content_text(no_live).contains("live execution is disabled")
+            d.allow_live = true
+            let live: std.json.Value = st_call(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"desktop_undo","arguments":{"live":true}}}"#, mut d)
+            assert st_content_text(live).contains("executed")
+            assert st_content_text(live).contains("scroll(0,-3)")
+            let guide: Driver = driver_new_fake(true, true, false, .None)
+            guide.apply(Action.Scroll { x: .None, y: .None, dx: 0.0, dy: 1.0 })?
+            let blocked: std.json.Value = st_call(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"desktop_undo","arguments":{"live":true}}}"#, mut guide)
+            assert st_content_text(blocked).contains("guide-only")
+            let clear_resp: std.json.Value = st_call(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"desktop_undo","arguments":{"clear":true}}}"#, mut guide)
+            assert st_content_text(clear_resp).contains("cleared")
+        }
+        }
+    }
+}
+
+test "safety audit log appends redacted JSONL with private permissions" {
+    provide { std.sys.Host } {
+        let dir: str = "/tmp/blood-drive-audit-test-${std.sys.Clock.now()}"
+        let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+        defer { let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { std.sys.IoError { .. } => false } }
+        let path: str = "${dir}/audit.jsonl"
+        audit_init(path.clone())?
+        let err: Option<str> = audit_try(path.clone(), "action", 3u64, "custom", "mock-vision", "type(\"password=hunter2\")", "executed", "err sk-abcdefgh12345678 data:image/png;base64,AAAAAAAAAAAAAAAAAAAAAAAA", 12u64, 34u64)
+        assert err is .None
+        let err2: Option<str> = audit_try(path.clone(), "plan", 4u64, "custom", "mock-vision", "click(1,2 left)", "planned", "", 5u64, 6u64)
+        assert err2 is .None
+        let st: std.sys.Stat = std.sys.Fs.lstat(path.clone())?
+        assert st.kind == .File
+        if !std.os.windows() { assert (st.mode & 0o077u16) == 0u16 }
+        let text: str = std.sys.Fs.read_text(path.clone())?
+        assert text.lines().len() == 2
+        assert text.contains("\"event\":\"action\"")
+        assert text.contains("\"provider\":\"custom\"")
+        assert text.contains("\"model\":\"mock-vision\"")
+        assert text.contains("\"tokens_in\":12")
+        assert text.contains("\"tokens_out\":34")
+        assert text.contains("[redacted]")
+        assert text.contains("[data-url redacted]")
+        assert !text.contains("hunter2")
+        assert !text.contains("sk-abcdefgh")
+        assert !text.contains("AAAA")
+        let first_line: str = text.lines().get_cloned(0) ?? ""
+        let parsed: std.json.Value = std.json.Value.parse(first_line) ?? .Null
+        assert st_str(parsed, "status") == "executed"
+        assert (st_parse(parsed, "step").as_u64() ?? 0u64) == 3u64
+        // Refuse a symlinked audit path.
+        let link: str = "${dir}/link.jsonl"
+        let _ = try { std.sys.Fs.symlink(path.clone(), link.clone())?; true } catch { std.sys.IoError { .. } => false }
+        let refused: bool = try { audit_init(link)?; false } catch { ToolError { .. } => true }
+        assert refused
+    }
+}
+
+test "safety permission warnings flag loose files and private files are quiet" {
+    provide { std.sys.Host } {
+        let dir: str = "/tmp/blood-drive-perm-test-${std.sys.Clock.now()}"
+        let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.create_dir_mode(dir.clone(), 0o700u32)?
+        defer { let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { std.sys.IoError { .. } => false } }
+        let loose: str = "${dir}/loose.env"
+        st_write_mode(loose.clone(), 0o644u32)?
+        let w: Option<str> = private_file_warning(loose, ".env")
+        if !std.os.windows() { assert w is .Some } else { assert w is .None }
+        let missing: Option<str> = private_file_warning("${dir}/missing.env", ".env")
+        assert missing is .None
+        // Audit writer creates 0600.
+        let audit: str = "${dir}/a.jsonl"
+        audit_init(audit.clone())?
+        let w2: Option<str> = private_file_warning(audit, "audit log")
+        if !std.os.windows() { assert w2 is .None } else { assert w2 is .None }
+    }
+}
+test "safety MCP observe and act write audit records without image data" {
+    provide { std.sys.Host } {
+        provide { LinuxInput } {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let dir: str = "/tmp/blood-drive-mcp-audit-${std.sys.Clock.now()}"
+            let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Fs.create_dir_mode(dir.clone(), 0o700u32)?
+            defer { let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { std.sys.IoError { .. } => false } }
+            let path: str = "${dir}/audit.jsonl"
+            audit_init(path.clone())?
+            let d: Driver = driver_new_fake(true, false, false, .None)
+            d.audit_log = path.clone()
+            let obs: std.json.Value = st_call(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_observe","arguments":{}}}"#, mut d)
+            assert st_content_text(obs).contains("width")
+            let act: std.json.Value = st_call(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_act","arguments":{"actions":[{"name":"click","x":640,"y":360}],"live":true}}}"#, mut d)
+            assert st_content_text(act).contains("executed")
+            let text: str = std.sys.Fs.read_text(path.clone())?
+            assert text.lines().len() == 2
+            assert text.contains("\"event\":\"observe\"")
+            assert text.contains("\"event\":\"action\"")
+            assert text.contains("click(640,360 left)")
+            assert text.contains("\"status\":\"executed\"")
+            assert !text.contains("iVBOR")
+            assert !text.contains("base64")
+            assert !text.contains("data:image")
+        }
+        }
+    }
+}
+
+test "safety env file loader refuses symlinked secret file" {
+    provide { std.sys.Host } {
+        let dir: str = "/tmp/blood-drive-envlink-${std.sys.Clock.now()}"
+        let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.create_dir_mode(dir.clone(), 0o700u32)?
+        defer { let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { std.sys.IoError { .. } => false } }
+        let real: str = "${dir}/real.env"
+        std.sys.write_text(real.clone(), "OPENAI_API_KEY=sk-abcdefgh12345678\n")?
+        let link: str = "${dir}/link.env"
+        let made: bool = try { std.sys.Fs.symlink(real.clone(), link.clone())?; true } catch { std.sys.IoError { .. } => false }
+        if made {
+            let refused: bool = try { let _ = load_env_file(link)?; false } catch { BadInput { .. } => true }
+            assert refused
+            let entries: Vec<(str, str)> = load_env_file(real.clone()) ?? []
+            assert entries.len() == 1
+            let warn: Option<str> = private_file_warning(link, "env file")
+            assert warn is .Some
+        }
+    }
+}

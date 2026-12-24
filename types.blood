@@ -316,13 +316,333 @@ fn short_text(text: str, limit: u64) -> str {
     }
 }
 
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn token_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 45u8
+}
+
+fn digit_byte(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn b64_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 43u8 || b == 47u8 || b == 61u8
+}
+
+fn upper_digit_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8)
+}
+
+fn starts_with_at(text: str, at: u64, pat: str) -> bool {
+    if at + pat.len() > text.len() { return false }
+    for k in 0..pat.len() {
+        if text.byte(at + k) != pat.byte(k) { return false }
+    }
+    true
+}
+
+fn starts_with_ci_at(text: str, at: u64, pat: str) -> bool {
+    if at + pat.len() > text.len() { return false }
+    for k in 0..pat.len() {
+        if ascii_lower_byte(text.byte(at + k)) != ascii_lower_byte(pat.byte(k)) { return false }
+    }
+    true
+}
+
+fn sensitive_key_name(low: str) -> bool {
+    low == "password" || low == "passwd" || low == "pwd" || low == "passphrase"
+        || low == "secret" || low == "client_secret" || low == "secret_key" || low == "secretkey"
+        || low == "api_key" || low == "apikey" || low == "api-key"
+        || low == "token" || low == "access_token" || low == "refresh_token" || low == "id_token" || low == "auth_token"
+        || low == "private_key" || low == "privatekey"
+        || low == "authorization" || low == "proxy-authorization"
+        || low == "cookie" || low == "set-cookie"
+        || low == "credit_card" || low == "card_number" || low == "cvv" || low == "cvc"
+        || low.ends_with("_password") || low.ends_with("_secret") || low.ends_with("_token")
+        || low.ends_with("_api_key") || low.ends_with("_private_key")
+}
+
+fn luhn_card_digits(digits: Vec<u8>) -> bool {
+    if digits.len() < 13 || digits.len() > 19 { return false }
+    let first: u8 = digits.get_cloned(0) ?? 0u8
+    let varied: bool = false
+    for d in digits.clone() {
+        if d != first { varied = true }
+    }
+    if !varied { return false }
+    let sum: u64 = 0
+    let n: u64 = digits.len()
+    let mut_i: u64 = 0
+    while mut_i < n {
+        let idx: u64 = n - 1 - mut_i
+        let d: u64 = (digits.get_cloned(idx) ?? 0u8).to_u64()
+        if mut_i % 2 == 1 {
+            let doubled: u64 = d * 2
+            if doubled > 9 { sum += doubled - 9 } else { sum += doubled }
+        } else {
+            sum += d
+        }
+        mut_i += 1
+    }
+    sum % 10 == 0
+}
+
+fn card_span_at(text: str, start: u64) -> Option<u64> {
+    // Returns the exclusive end index (after the last digit) when the digit
+    // run starting at `start` looks like a Luhn-valid payment card.
+    let j: u64 = start
+    let last_digit: u64 = start
+    let found_digit: bool = false
+    let digits: Vec<u8> = []
+    let scanned: u64 = 0
+    while j < text.len() && scanned < 40 {
+        let b: u8 = text.byte(j)
+        if digit_byte(b) {
+            digits.push(b - 48u8)
+            last_digit = j + 1
+            found_digit = true
+        } else if b == 32u8 || b == 45u8 {
+            // Allow spaces/hyphens inside a card number.
+        } else {
+            break
+        }
+        j += 1
+        scanned += 1
+    }
+    if !found_digit { return .None }
+    if luhn_card_digits(digits) { return .Some(last_digit) }
+    .None
+}
+
+/// Redact high-confidence secret patterns and data URLs from arbitrary text.
+/// Never reveals raw secrets; preserves surrounding text where practical.
+pub fn redact_text(text: str) -> str {
+    if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
+        return "[redacted private key block]".clone()
+    }
+    let out: str = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b >= 128u8 {
+            let n: u64 = if (b & 0xe0u8) == 0xc0u8 { 2u64 } else if (b & 0xf0u8) == 0xe0u8 { 3u64 } else { 4u64 }
+            out.push(text[i..i + n].clone())
+            i += n
+            continue
+        }
+        // Data URLs (base64 image payloads) must never appear in logs/errors.
+        if b == 100u8 && starts_with_ci_at(text, i, "data:") {
+            let j: u64 = i + 5u64
+            let comma: u64 = text.len()
+            let scan_limit: u64 = std.num.min(text.len(), i + 128u64)
+            let mut_k: u64 = j
+            while mut_k < scan_limit {
+                if text.byte(mut_k) == 44u8 { comma = mut_k; break }
+                mut_k += 1
+            }
+            if comma < text.len() {
+                let is_b64: bool = {
+                    let header: str = text[i..comma].clone()
+                    std.text.lower(header).contains(";base64")
+                };
+                if is_b64 {
+                    let end: u64 = {
+                        let k: u64 = comma + 1u64
+                        while k < text.len() {
+                            let cb: u8 = text.byte(k)
+                            if cb == 32u8 || cb == 9u8 || cb == 10u8 || cb == 13u8 || cb == 34u8 || cb == 39u8 || cb == 41u8 || cb == 93u8 || cb == 125u8 { break }
+                            k += 1
+                        }
+                        k
+                    };
+                    out.push("[data-url redacted]".clone())
+                    i = end
+                    continue
+                }
+            }
+        }
+        // Bearer tokens not preceded by a sensitive key label.
+        if starts_with_ci_at(text, i, "bearer") && (i == 0u64 || !token_byte(text.byte(i - 1u64))) {
+            let mut_j: u64 = i + 6u64
+            while mut_j < text.len() && (text.byte(mut_j) == 32u8 || text.byte(mut_j) == 9u8) { mut_j += 1 }
+            let tok_start: u64 = mut_j
+            while mut_j < text.len() && token_byte(text.byte(mut_j)) { mut_j += 1 }
+            if mut_j - tok_start >= 8u64 {
+                out.push("Bearer [redacted]".clone())
+                i = mut_j
+                continue
+            }
+        }
+        // Sensitive key=value / key: value assignments.
+        if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 45u8 {
+            if i == 0u64 || !token_byte(text.byte(i - 1u64)) {
+                let mut_j: u64 = i
+                while mut_j < text.len() && token_byte(text.byte(mut_j)) { mut_j += 1 }
+                let key_len: u64 = mut_j - i
+                if key_len >= 3u64 && key_len <= 40u64 {
+                    let mut_k: u64 = mut_j
+                    while mut_k < text.len() && (text.byte(mut_k) == 32u8 || text.byte(mut_k) == 9u8) { mut_k += 1 }
+                    if mut_k < text.len() && (text.byte(mut_k) == 61u8 || text.byte(mut_k) == 58u8) {
+                        let key_raw: str = text[i..mut_j].clone()
+                        let key_low: str = std.text.lower(key_raw)
+                        if sensitive_key_name(key_low) {
+                            mut_k += 1
+                            while mut_k < text.len() && (text.byte(mut_k) == 32u8 || text.byte(mut_k) == 9u8) { mut_k += 1 }
+                            let quote: u8 = if mut_k < text.len() && (text.byte(mut_k) == 34u8 || text.byte(mut_k) == 39u8) { let q: u8 = text.byte(mut_k); mut_k += 1; q } else { 0u8 }
+                            let val_start: u64 = mut_k
+                            let mut_end: u64 = val_start
+                            if quote != 0u8 {
+                                while mut_end < text.len() && text.byte(mut_end) != quote && text.byte(mut_end) != 10u8 && text.byte(mut_end) != 13u8 { mut_end += 1 }
+                            } else {
+                                while mut_end < text.len() {
+                                    let vb: u8 = text.byte(mut_end)
+                                    if vb == 32u8 || vb == 9u8 || vb == 10u8 || vb == 13u8 || vb == 44u8 || vb == 59u8 || vb == 41u8 || vb == 93u8 || vb == 125u8 { break }
+                                    mut_end += 1
+                                }
+                            }
+                            if mut_end > val_start {
+                                out.push(text[i..val_start].clone())
+                                out.push("[redacted]".clone())
+                                if quote != 0u8 && mut_end < text.len() && text.byte(mut_end) == quote {
+                                    out.push(text[mut_end..mut_end + 1u64].clone())
+                                    i = mut_end + 1u64
+                                } else {
+                                    i = mut_end
+                                }
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Long unbroken base64-like runs (e.g. echoed image payloads) are masked.
+        if b64_byte(b) && (i == 0u64 || !b64_byte(text.byte(i - 1u64))) {
+            let mut_j: u64 = i
+            while mut_j < text.len() && b64_byte(text.byte(mut_j)) { mut_j += 1 }
+            if mut_j - i >= 80u64 {
+                out.push("[base64 redacted]".clone())
+                i = mut_j
+                continue
+            }
+        }
+        // Provider API key prefixes: sk-..., ghp_..., AKIA...
+        if (i == 0u64 || !token_byte(text.byte(i - 1u64))) {
+            if starts_with_at(text, i, "sk-") {
+                let mut_j: u64 = i + 3u64
+                while mut_j < text.len() && token_byte(text.byte(mut_j)) { mut_j += 1 }
+                if mut_j - i >= 12u64 {
+                    out.push("[redacted]".clone())
+                    i = mut_j
+                    continue
+                }
+            }
+            let gh: bool = starts_with_at(text, i, "ghp_") || starts_with_at(text, i, "gho_")
+                || starts_with_at(text, i, "ghu_") || starts_with_at(text, i, "ghs_")
+                || starts_with_at(text, i, "ghr_") || starts_with_at(text, i, "github_pat_");
+            if gh {
+                let mut_j: u64 = i
+                while mut_j < text.len() && token_byte(text.byte(mut_j)) { mut_j += 1 }
+                if mut_j - i >= 20u64 {
+                    out.push("[redacted]".clone())
+                    i = mut_j
+                    continue
+                }
+            }
+            if starts_with_at(text, i, "AKIA") || starts_with_at(text, i, "ASIA") {
+                if i + 20u64 <= text.len() {
+                    let ok: bool = {
+                        let all: bool = true
+                        for k in 4..20 {
+                            if !upper_digit_byte(text.byte(i + k)) { all = false }
+                        }
+                        all
+                    };
+                    if ok {
+                        out.push("[redacted]".clone())
+                        i += 20u64
+                        continue
+                    }
+                }
+            }
+            // Payment-card-like digit sequences (Luhn-valid, 13..19 digits).
+            if digit_byte(b) {
+                if card_span_at(text, i) is .Some(end) {
+                    out.push("[redacted card]".clone())
+                    i = end
+                    continue
+                }
+            }
+        }
+        out.push(text[i..i + 1u64].clone())
+        i += 1u64
+    }
+    out
+}
+
+/// A pragmatic high-confidence heuristic for secret-like typed text.
+pub fn looks_like_secret(text: str) -> bool {
+    redact_text(text.clone()) != text
+}
+
+/// Replace secret-like fields in an action before display/storage.
+pub fn redact_action(a: Action) -> Action {
+    match a {
+        .TypeText { text } => if looks_like_secret(text.clone()) { Action.TypeText { text: "[redacted secret-like text]".clone() } } else { Action.TypeText { text: text.clone() } },
+        .Done { text } => if looks_like_secret(text.clone()) { Action.Done { text: "[redacted secret-like text]".clone() } } else { Action.Done { text: text.clone() } },
+        .Ask { text } => if looks_like_secret(text.clone()) { Action.Ask { text: "[redacted secret-like text]".clone() } } else { Action.Ask { text: text.clone() } },
+        .Mark { x, y, label, color } => if looks_like_secret(label.clone()) { Action.Mark { x, y, label: "[redacted]".clone(), color: color.clone() } } else { Action.Mark { x, y, label: label.clone(), color: color.clone() } },
+        .OverlayText { x, y, text, color, ttl_ms } => Action.OverlayText { x, y, text: redact_text(text), color: color.clone(), ttl_ms },
+        .Move { x, y } => Action.Move { x, y },
+        .Click { x, y, button, count } => Action.Click { x, y, button, count },
+        .Drag { x, y, x2, y2, button, duration_ms } => Action.Drag { x, y, x2, y2, button, duration_ms },
+        .Scroll { x, y, dx, dy } => Action.Scroll { x, y, dx, dy },
+        .Key { combo } => Action.Key { combo: combo.clone() },
+        .Wait { ms } => Action.Wait { ms },
+        .Arrow { x, y, x2, y2 } => Action.Arrow { x, y, x2, y2 },
+        .Draw { points, color } => Action.Draw { points: points.clone(), color: color.clone() },
+        .Clear => Action.Clear,
+    }
+}
+
+/// True when an action would type text matching the secret safety floor.
+pub fn action_types_secret(a: Action) -> bool {
+    match a {
+        .TypeText { text } => looks_like_secret(text),
+        _ => false,
+    }
+}
+
+/// A compact, log-safe description of an action (secrets redacted).
+pub fn redact_description(a: Action) -> str {
+    redact_text(describe_action(redact_action(a)))
+}
+
+pub fn describe_actions_redacted(actions: Vec<Action>) -> str {
+    let out: str = ""
+    for i in 0..actions.len() {
+        let a: Action = actions.get_cloned(i) ?? Action.Wait { ms: 0 }
+        if i > 0 { out.push("; ") }
+        out.push(redact_description(a))
+    }
+    out
+}
+
+/// Like write_action, but removes secret-like text fields before serialization.
+pub fn write_action_redacted(mut w: std.json.Writer, a: Action) {
+    write_action(mut w, redact_action(a))
+}
+
 /// A compact, log-safe description of an action.
 pub fn describe_action(a: Action) -> str {
     match a {
         .Move { x, y } => "move(${x.to_u64()},${y.to_u64()})",
         .Click { x, y, button, count } => if count >= 2 { "double_click(${x.to_u64()},${y.to_u64()} ${button.name()})" } else { "click(${x.to_u64()},${y.to_u64()} ${button.name()})" },
         .Drag { x, y, x2, y2, button, .. } => "drag(${x.to_u64()},${y.to_u64()} -> ${x2.to_u64()},${y2.to_u64()} ${button.name()})",
-        .Scroll { dx, dy, .. } => "scroll(${dx.to_u64()},${dy.to_u64()})",
+        .Scroll { dx, dy, .. } => "scroll(${dx.round().to_i64()},${dy.round().to_i64()})",
         .TypeText { text } => "type(\"${short_text(text, 60)}\")",
         .Key { combo } => "key(${combo})",
         .Wait { ms } => "wait(${ms}ms)",

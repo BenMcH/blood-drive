@@ -37,17 +37,18 @@ test "mcp initialize and tools list" {
         assert jstr(jget(r0, "serverInfo"), "name") == "blood-drive"
         let listed: std.json.Value = call_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, mut d)
         let tools: std.json.Value = jget(jget(listed, "result"), "tools")
-        assert tools.len() == 7
+        assert tools.len() == 8
         let names: str = ""
         for i in 0..tools.len() {
             let t: std.json.Value = jidx(tools, i)
             names = "${names} ${jstr(t, "name")}"
-            if jstr(t, "name") == "desktop_locate" || jstr(t, "name") == "desktop_verify" {
+            if jstr(t, "name") == "desktop_locate" || jstr(t, "name") == "desktop_verify" || jstr(t, "name") == "desktop_undo" {
                 assert jstr(jget(t, "inputSchema"), "type") == "object"
             }
         }
         assert names.contains("desktop_locate")
         assert names.contains("desktop_verify")
+        assert names.contains("desktop_undo")
         assert handle_mcp_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, mut d) == ""
         }
         }

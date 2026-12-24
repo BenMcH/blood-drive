@@ -63,7 +63,7 @@ const TOOLS_JSON: str = """
   },
   {
     "name": "desktop_act",
-    "description": "Validate and optionally execute desktop input actions (move, click, double_click, right_click, drag, scroll, type, key, wait) in pixel coordinates for the current view. Dry-run by default (live:false). live:true requires the server to be started with --allow-live and rejects destructive shortcuts; there is no way for a client to self-approve.",
+    "description": "Validate and optionally execute desktop input actions (move, click, double_click, right_click, drag, scroll, type, key, wait) in pixel coordinates for the current view. Dry-run by default (live:false). live:true requires the server to be started with --allow-live and rejects destructive shortcuts and secret-like typed text (redacted in output/audit); there is no way for a client to self-approve.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -86,6 +86,18 @@ const TOOLS_JSON: str = """
           "type": "boolean",
           "default": false
         }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "desktop_undo",
+    "description": "Undo the most recent reversible desktop action. Only the last scroll action can be reversed (at its original location); clicks, typing and key presses cannot be generically undone. Dry-run by default; set live:true (requires server --allow-live and not guide-only) to inject the reverse scroll. Set clear:true to discard the stored undo record without injecting input.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "live": { "type": "boolean", "default": false },
+        "clear": { "type": "boolean", "default": false }
       },
       "additionalProperties": false
     }
@@ -466,19 +478,27 @@ fn save_png(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { ToolError } 
     let _ = try { std.sys.Fs.write(path, bytes)? } catch { std.sys.IoError { .. } => fail tool_error("could not write ${path}") }
 }
 
+fn mcp_audit(d: Driver, event: str, action: str, status: str, error: str) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = audit_try(d.audit_log.clone(), event, 0u64, d.provider_line.clone(), "", action, status, error, 0u64, 0u64)
+}
+
 fn tool_observe(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { ToolError, BadInput } {
     let save_path: str = mcp_get_str(args, "save_path") ?? ""
     let include_ocr: bool = mcp_get_bool(args, "include_ocr") ?? false
     let ocr_lang: str = mcp_ocr_lang(args)?
     if mcp_get_str(args, "image_path") is .Some(path) {
         if path.is_empty() { fail BadInput { message: "image_path is empty" } }
-        let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail tool_error("could not read ${path}") }
+        let st: std.sys.Stat = try { std.sys.Fs.lstat(path.clone())? } catch { std.sys.IoError { .. } => fail tool_error("could not read ${path}") }
+        if st.kind != .File { fail BadInput { message: "image_path must be a regular non-symlink file" } }
+        let bytes: Vec<u8> = try { std.sys.Fs.read(path.clone())? } catch { std.sys.IoError { .. } => fail tool_error("could not read ${path}") }
         let info: PngInfo = png_dimensions_or(bytes, 0, 0)
+        let png: Vec<u8> = try { redact_png_for_driver(d, bytes.clone())? } catch { ToolError { message } => fail tool_error("redaction failed: ${message}") }
         let view: Region = full_region(info.width.to_f64(), info.height.to_f64())
-        let ocr_opt: Option<OcrResult> = if include_ocr { .Some(run_ocr(bytes.clone(), ocr_lang)) } else { .None }
+        let ocr_opt: Option<OcrResult> = if include_ocr { .Some(run_ocr(png.clone(), ocr_lang)) } else { .None }
+        mcp_audit(d, "observe", "supplied image_path ${info.width}x${info.height}", "ok", "")
         return ToolOutput {
             text: meta_json(info.width, info.height, view, "image_path", "image/png", ocr_opt),
-            image_base64: base64_png(bytes),
+            image_base64: base64_png(png),
             image_mime: "image/png",
             is_error: false,
         }
@@ -488,11 +508,13 @@ fn tool_observe(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.s
         let mime: str = pair.0
         let bytes: Vec<u8> = pair.1
         let info: PngInfo = png_dimensions_or(bytes, 0, 0)
+        let png: Vec<u8> = try { redact_png_for_driver(d, bytes.clone())? } catch { ToolError { message } => fail tool_error("redaction failed: ${message}") }
         let view: Region = full_region(info.width.to_f64(), info.height.to_f64())
-        let ocr_opt: Option<OcrResult> = if include_ocr { .Some(run_ocr(bytes.clone(), ocr_lang)) } else { .None }
+        let ocr_opt: Option<OcrResult> = if include_ocr { .Some(run_ocr(png.clone(), ocr_lang)) } else { .None }
+        mcp_audit(d, "observe", "supplied image_url ${info.width}x${info.height}", "ok", "")
         return ToolOutput {
             text: meta_json(info.width, info.height, view, "image_url", mime, ocr_opt),
-            image_base64: base64_png(bytes),
+            image_base64: base64_png(png),
             image_mime: mime,
             is_error: false,
         }
@@ -502,6 +524,7 @@ fn tool_observe(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.s
         save_png(save_path, obs.png.clone())?
     }
     let ocr_opt: Option<OcrResult> = if include_ocr { .Some(run_ocr(obs.png.clone(), ocr_lang)) } else { .None }
+    mcp_audit(d, "observe", "capture ${obs.width}x${obs.height} (${obs.backend})", "ok", "")
     ToolOutput {
         text: meta_json(obs.width, obs.height, obs.view, obs.backend, "image/png", ocr_opt),
         image_base64: base64_png(obs.png),
@@ -534,9 +557,10 @@ fn tool_annotate(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.
     if !live {
         w.field_str("mode", "dry-run")
         w.field_bool("executed", false)
-        w.field_str("actions", describe_actions(parsed))
+        w.field_str("actions", describe_actions_redacted(parsed))
         w.field_str("note", "Pass live:true with a server started with --allow-live to draw on the overlay.")
         w.end_object()
+        mcp_audit(d, "annotate", describe_actions_redacted(parsed), "dry_run", "")
         return output_text(w.finish())
     }
     if !d.allow_live {
@@ -549,6 +573,7 @@ fn tool_annotate(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.
     w.field_str("status", "drawing")
     w.field_bool("executed", true)
     w.end_object()
+    mcp_audit(d, "annotate", describe_actions_redacted(parsed), "executed", "")
     output_text(w.finish())
 }
 
@@ -562,6 +587,13 @@ fn tool_act(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.P
     if parsed.len() > 8 { fail BadInput { message: "at most 8 actions per call" } }
     let live: bool = mcp_get_bool(args, "live") ?? false
     let w: std.json.Writer = std.json.Writer.new()
+    let any_secret: bool = {
+        let found: bool = false
+        for a in parsed.clone() {
+            if action_types_secret(a) { found = true }
+        }
+        found
+    };
     if !live || d.dry_run {
         w.begin_object()
         w.field_str("mode", "dry-run")
@@ -569,30 +601,35 @@ fn tool_act(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.P
         w.key("actions")
         w.begin_array()
         for a in parsed {
-            write_action(mut w, a)
+            write_action_redacted(mut w, a)
         }
         w.end_array()
-        w.field_str("description", describe_actions(parsed))
+        w.field_str("description", describe_actions_redacted(parsed))
+        if any_secret { w.field_bool("secret_like_text_rejected_live", true) }
         w.field_str("note", "Validation only. Pass live:true to a server started with --allow-live to execute.")
         w.end_object()
+        mcp_audit(d, "action", describe_actions_redacted(parsed), "dry_run", "")
         return output_text(w.finish())
     }
     if !d.allow_live {
         return output_error("live execution is disabled; restart `blood-drive mcp --allow-live` (or set BLOOD_DRIVE_MCP_ALLOW_LIVE=1)")
     }
     if d.guide_only {
-        for a in parsed {
+        for a in parsed.clone() {
             if is_input_action(a) { return output_error("guide-only mode rejects input actions") }
         }
     }
-    for a in parsed {
+    for a in parsed.clone() {
+        if action_types_secret(a.clone()) {
+            return output_error("refusing secret-like typed text: MCP live calls have no interactive approval")
+        }
         match a {
             .Key { combo } => if is_destructive_key(combo) { return output_error("refusing destructive keyboard shortcut '${combo}' without interactive approval") },
             _ => (),
         }
     }
     d.ensure_view()?
-    let converted: Vec<Action> = actions_from_pixels(parsed, d.view)
+    let converted: Vec<Action> = actions_from_pixels(parsed.clone(), d.view)
     let executed: u64 = 0
     for i in 0..converted.len() {
         if d.stop_requested() {
@@ -607,18 +644,22 @@ fn tool_act(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.P
             return out
         }
         let a: Action = converted.get_cloned(i) ?? Action.Wait { ms: 0 }
+        let desc: str = redact_description(parsed.get_cloned(i) ?? Action.Wait { ms: 0 })
         let failed: Option<str> = try { d.apply(a)?; Option.None } catch { ToolError { message } => Option.Some(message) }
         if failed is .Some(message) {
+            let safe_message: str = redact_text(message)
+            mcp_audit(d, "action", desc, "failed", safe_message)
             w.begin_object()
             w.field_str("status", "failed")
             w.field_u64("executed", executed)
-            w.field_str("error", message)
+            w.field_str("error", safe_message)
             w.end_object()
             let out: ToolOutput = output_text(w.finish())
             out.is_error = true
             return out
         }
         executed += 1
+        mcp_audit(d, "action", desc, "executed", "")
     }
     w.begin_object()
     w.field_str("status", "executed")
@@ -627,10 +668,52 @@ fn tool_act(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.P
     w.key("actions")
     w.begin_array()
     for a in parsed {
-        write_action(mut w, a)
+        write_action_redacted(mut w, a)
     }
     w.end_array()
     w.end_object()
+    output_text(w.finish())
+}
+
+fn tool_undo(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput } fails { ToolError } {
+    let live: bool = mcp_get_bool(args, "live") ?? false
+    let clear: bool = mcp_get_bool(args, "clear") ?? false
+    let w: std.json.Writer = std.json.Writer.new()
+    if clear {
+        d.clear_undo()
+        w.begin_object()
+        w.field_str("status", "cleared")
+        w.field_bool("undoable", false)
+        w.end_object()
+        mcp_audit(d, "action", "undo clear", "cleared", "")
+        return output_text(w.finish())
+    }
+    let status: (bool, str) = d.undo_status()
+    let usable: bool = status.0
+    let action_desc: str = status.1
+    if !live {
+        w.begin_object()
+        w.field_str("mode", "dry-run")
+        w.field_bool("undoable", usable)
+        w.field_str("action", action_desc)
+        w.field_str("note", "Pass live:true with a server started with --allow-live to inject the reverse scroll. Only the last scroll action is reversible.")
+        w.end_object()
+        mcp_audit(d, "action", "undo ${action_desc}", "dry_run", "")
+        return output_text(w.finish())
+    }
+    if !d.allow_live {
+        return output_error("live execution is disabled; restart `blood-drive mcp --allow-live` (or set BLOOD_DRIVE_MCP_ALLOW_LIVE=1)")
+    }
+    if d.guide_only {
+        return output_error("guide-only mode rejects undo input actions")
+    }
+    let result: str = try { d.undo_last()? } catch { ToolError { message } => return output_error(message) }
+    w.begin_object()
+    w.field_str("status", "executed")
+    w.field_bool("undoable", false)
+    w.field_str("result", result)
+    w.end_object()
+    mcp_audit(d, "action", "undo ${result}", "executed", "")
     output_text(w.finish())
 }
 
@@ -811,6 +894,8 @@ fn run_tool(name: str, args: std.json.Value, mut d: Driver) -> ToolOutput needs 
         tool_annotate(args, mut d)?
     } else if name == "desktop_act" {
         tool_act(args, mut d)?
+    } else if name == "desktop_undo" {
+        tool_undo(args, mut d)?
     } else if name == "desktop_stop" {
         tool_stop(args, mut d)?
     } else if name == "desktop_locate" {
@@ -861,7 +946,7 @@ pub fn handle_mcp_line(text: str, mut d: Driver) -> str needs { std.sys.Process,
             .None => return error_json(id_json, -32602, "Invalid params: missing tool name"),
         }
         let args: std.json.Value = if mcp_get_owned(params, "arguments") is .Some(a) { a } else { std.json.Value.parse("{}") ?? .Null }
-        let known: bool = name == "desktop_status" || name == "desktop_observe" || name == "desktop_annotate" || name == "desktop_act" || name == "desktop_stop" || name == "desktop_locate" || name == "desktop_verify"
+        let known: bool = name == "desktop_status" || name == "desktop_observe" || name == "desktop_annotate" || name == "desktop_act" || name == "desktop_undo" || name == "desktop_stop" || name == "desktop_locate" || name == "desktop_verify"
         if !known {
             return error_json(id_json, -32602, "Unknown tool: ${name}")
         }

@@ -29,12 +29,17 @@ Verified on this repository's Ubuntu 24.04 test host:
 
 | Piece | State |
 | --- | --- |
-| MCP stdio server (newline JSON + Content-Length) | works; 7 tool schemas + protocol tests |
+| MCP stdio server (newline JSON + Content-Length) | works; 8 tool schemas + protocol tests |
 | OpenAI Responses / Chat Completions / Anthropic wire formats | works; live 401 checks + mock-provider end-to-end loop + locate/verify mock integration |
 | `desktop_locate` / `desktop_verify` MCP tools | implemented; strict JSON validation + bbox/center geometry unit-tested; Chat/Responses/Anthropic mock-provider integration green; real paid vision calls not made here |
 | Local OCR (tesseract TSV) | implemented; parser unit-tested + synthetic fake-tesseract integration; `tesseract` binary not installed on this host so real OCR is unverified |
+| Screenshot redaction (solid/blur, env/CLI/MCP) | works; pure-Blood PNG codec + safety tests |
+| Secret-like typed-text safety floor | works; agent asks/refuses, MCP live rejects; redacted history/errors |
+| Last-scroll undo (CLI + MCP `desktop_undo`) | works with fake driver; scroll only; private state file |
+| Privacy-preserving JSONL audit log | works; redacted fields, `0600` on POSIX, symlink refusal |
 | OpenCode / OpenCode Go presets | works; live 401 checks (Go adds `x-opencode-session`) |
 | BYO-token config (`.env`, env, presets, redaction) | works; 4 config tests |
+| Config/secret file permission checks (doctor/startup warnings) | works; symlink refusal + mode warnings |
 | Linux capture via `grim` (wlroots/Sway/Hyprland) | verified in headless Sway |
 | Linux capture via ImageMagick `import` (X11) | implemented |
 | Linux capture via portal Screenshot helper | implemented; exercised against the fake portal harness (this container's xdp-wlr frontend did not expose Screenshot) |
@@ -82,6 +87,9 @@ Read the research and design notes in [`docs/`](docs/):
   TTLs, on-screen text, click-through behavior, GNOME fallback, emergency stop
   per OS/compositor, and env vars.
 - [`docs/MCP.md`](docs/MCP.md) — MCP boundary, tool schemas and reference notes.
+- [`docs/SAFETY.md`](docs/SAFETY.md) — screenshot redaction, secret-like
+  typed-text policy, scroll undo limits, audit log format/privacy and secret
+  file permission checks (threat model and limitations).
 - [`docs/BLOOD_RECIPES.md`](docs/BLOOD_RECIPES.md) — verified Blood 0.0.19 API
   recipes used by this implementation.
 
@@ -171,6 +179,7 @@ Provider keys are redacted in status and never logged or sent to tesseract.
 ./blood-drive doctor
 
 # Screenshot (PNG path) — JSON metadata + base64 PNG on stdout
+# With BLOOD_DRIVE_REDACT_REGIONS set, observe/provider images are redacted first.
 ./blood-drive observe --out /tmp/screen.png
 
 # Direct actions (pixel coordinates in the current view)
@@ -178,6 +187,9 @@ Provider keys are redacted in status and never logged or sent to tesseract.
 ./blood-drive click 640 360
 ./blood-drive type "hello"
 ./blood-drive key "ctrl+l"
+
+# Undo the last scroll (only the most recent scroll is reversible)
+./blood-drive undo            # or: ./blood-drive undo --clear
 
 # Click-through annotations accumulate on the persistent overlay daemon
 ./blood-drive annotate --actions '[{"name":"mark","x":500,"y":500,"label":"target"}]'
@@ -243,8 +255,10 @@ BLOOD_DRIVE_BASE_URL=http://127.0.0.1:8080/v1 BLOOD_DRIVE_API_KEY=... \
 
 Common options: `--dry-run` (plan only), `--guide-only` (annotations only, never
 inputs), `--approval ask|smart|auto` (default `smart`: prompts for click, drag,
-typing and key presses; `auto` skips prompts; destructive shortcuts are always
-refused), `--max-steps N` (default 12), `--once`, `--base-url`, `--protocol`.
+typing and key presses; `auto` skips prompts except secret-like typed text which
+is always refused; destructive shortcuts are always refused), `--max-steps N`
+(default 12), `--once`, `--base-url`, `--protocol`, `--redact x,y,w,h`
+(repeatable), `--redact-mode solid|blur`, `--audit PATH`.
 
 ### Configuration
 
@@ -265,6 +279,10 @@ Precedence: CLI flags > process environment > `.env` (or
 | `BLOOD_DRIVE_APPROVAL` | `ask` / `smart` / `auto` |
 | `BLOOD_DRIVE_DRY_RUN`, `BLOOD_DRIVE_GUIDE_ONLY` | `1` to enable |
 | `BLOOD_DRIVE_REGION` | `x,y,width,height` capture region in pixels |
+| `BLOOD_DRIVE_REDACT_REGIONS` | `x,y,w,h;x,y,w,h` pixel rectangles redacted before upload/output |
+| `BLOOD_DRIVE_REDACT_MODE` | `solid` (default, opaque black) or `blur` |
+| `BLOOD_DRIVE_AUDIT_LOG` | optional JSONL audit log path (`0600`, redacted fields, no images/prompts/keys) |
+| `BLOOD_DRIVE_STATE_DIR` | private state dir for `undo.json` (default `.blood-drive`) |
 | `BLOOD_DRIVE_CAPTURE`, `BLOOD_DRIVE_INPUT`, `BLOOD_DRIVE_OVERLAY` | backend names |
 | `BLOOD_DRIVE_WINDOWS_POWERSHELL`, `BLOOD_DRIVE_WINDOWS_HELPER`, `BLOOD_DRIVE_WINDOWS_CAPTURE_HELPER`, `BLOOD_DRIVE_WINDOWS_OVERLAY_HELPER`, `BLOOD_DRIVE_WINDOWS_AX_HELPER` | Windows PowerShell/helper path overrides |
 | `BLOOD_DRIVE_WINDOWS_CAPTURE_PRIMARY` | `1` captures the primary display only on Windows (default full virtual screen) |
@@ -290,9 +308,10 @@ Tools:
 | Tool | Behaviour |
 | --- | --- |
 | `desktop_status` | read-only platform/backend/provider summary, including `ocr_available`/`ocr_backend`/`ocr_note` |
-| `desktop_observe` | capture (or load `image_path` / `image_url`) and return MCP image + metadata; optional `save_path` and local `include_ocr`/`ocr_lang` |
+| `desktop_observe` | capture (or load `image_path` / `image_url`) and return MCP image + metadata; optional `save_path` and local `include_ocr`/`ocr_lang`; configured redaction applied |
 | `desktop_annotate` | draw click-through marks/arrows/draws/on-screen `overlay_text`/clear on the persistent overlay in pixel coords; annotations accumulate/TTL; dry-run unless `live:true` |
-| `desktop_act` | validate (dry-run) or execute pixel action list (`move`, `click`, `double_click`, `right_click`, `drag`, `scroll`, `type`, `key`, `wait`); `live:true` required for input |
+| `desktop_act` | validate (dry-run) or execute pixel action list (`move`, `click`, `double_click`, `right_click`, `drag`, `scroll`, `type`, `key`, `wait`); `live:true` required for input; secret-like typed text is redacted/rejected |
+| `desktop_undo` | dry-run report or (`live:true`) reverse the last scroll at its stored location; `clear:true` discards undo state; only scroll is reversible |
 | `desktop_stop` | mark stopped, clear overlay (and shut down the overlay daemon), release held portal input |
 | `desktop_locate` | locate a target with the configured vision model; strict validated JSON with normalized 0..1000 box, pixel bbox/center, confidence, description; optional dry-run/live overlay mark; never injects input |
 | `desktop_verify` | read-only verification of `expected` against the current/supplied PNG using the configured vision model; returns `verified`/`failed`/`uncertain` + confidence/explanation; optional local OCR; never acts |
@@ -303,7 +322,12 @@ Safety model:
   server was started with `--allow-live` (or `BLOOD_DRIVE_MCP_ALLOW_LIVE=1`).
 - MCP clients cannot self-approve; destructive shortcuts (`alt+f4`,
   `ctrl+alt+del`, `super+q`, ...) are rejected in live MCP calls.
-- `BLOOD_DRIVE_GUIDE_ONLY=1` rejects input in live calls.
+- `BLOOD_DRIVE_GUIDE_ONLY=1` rejects input in live calls (including undo).
+- Secret-like typed text is rejected in live MCP calls (no interactive
+  approval path); dry-run output is redacted. Screenshots (captured or supplied)
+  are redacted before being returned when redaction regions are configured.
+- `desktop_undo` follows the same live opt-in + guide-only rules; only the most
+  recent scroll action is reversible (clicks/typing/keys are not).
 - `desktop_locate` never injects input; its optional overlay mark is dry-run
   unless `annotate:true`, `live:true` **and** the server was started with
   `--allow-live`. `desktop_verify` is strictly read-only. Malformed, truncated,
@@ -343,12 +367,15 @@ block). For observation/annotation-only workflows leave it off.
 ## Architecture
 
 ```
-main.blood        CLI dispatch, direct commands, doctor/observe/annotate/stop
-config.blood      providers, presets, .env parsing, redaction, URL guard
-types.blood       Action model (including overlay_text), normalized<->pixel conversion, JSON parse/write
+main.blood        CLI dispatch, direct commands, doctor/observe/annotate/undo/stop
+config.blood      providers, presets, .env parsing, redaction config, URL guard, file perms
+types.blood       Action model (including overlay_text), coordinate conversion, secret detection/redaction, JSON
+image_util.blood  PNG dimensions, base64/data URLs
+redact.blood      pure-Blood PNG decode/encode + solid/blur rectangle redaction
+audit.blood       redacted JSONL activity log (0600, symlink refusal)
 image_util.blood  PNG dimensions, base64/data URLs
 platform.blood    environment probing and backend ladder
-driver.blood      capture/execute/annotate state, view tracking, status JSON
+driver.blood      capture/redact/execute/annotate state, undo record, status JSON
 backend.blood     backend dispatch + fake backend
 overlay.blood     persistent overlay daemon client, protocol formatting, minimal env
 stop.blood        emergency stop marker/polling + portal close cleanup
@@ -357,13 +384,13 @@ portal.blood      portal helper client (JSON-lines over Unix socket, minimal env
 linux_uinput.blood native /dev/uinput virtual absolute pointer + keyboard (FFI)
 macos.blood       macOS screencapture capture, CGEvent/overlay/AX helper dispatch
 windows.blood     Windows PowerShell capture/input/WPF overlay/UIA helper dispatch
-provider.blood    OpenAI Responses/Chat/Anthropic HTTP clients + generic JSON queries + prompts
+provider.blood    OpenAI Responses/Chat/Anthropic HTTP clients + generic JSON queries + prompts + redacted errors
 vision.blood      locate/verify strict reply validation, geometry and prompt packaging
 ocr.blood         local tesseract invocation, minimal env and TSV line-box parser
 overlay.blood     persistent overlay daemon protocol/socket client
 stop.blood        emergency stop marker polling and marker write
-agent.blood       capture -> model -> approve -> execute loop (checks stop flag)
-mcp.blood         MCP schemas, tools and JSON-RPC dispatch (locate/verify/OCR, stop)
+agent.blood       capture -> model -> approve -> execute loop + audit/secret floor + stop checks
+mcp.blood         MCP schemas, tools and JSON-RPC dispatch (locate/verify/OCR, undo, stop)
 transport.blood   stdio line/framing loop
 helpers/bd-overlay.c   C Wayland layer-shell + cairo persistent click-through overlay daemon
 helpers/bd-x11-stop.c  C X11 XGrabKey double-Esc emergency-stop helper
@@ -380,6 +407,7 @@ helpers/windows/bd-windows-overlay.ps1  PowerShell WPF click-through overlay (PI
 helpers/windows/bd-windows-ax.ps1       PowerShell UIAutomation tree dump
 scripts/          probes, mock provider(s), portal/agent/wayland/stop end-to-end scripts, udev helper
 tests/            fake D-Bus portal, Python helper and MCP locate/verify/OCR integration tests
+safety_tests.blood unit tests for redaction, secret policy, undo, audit and perms
 ```
 
 Model-facing actions use normalized coordinates (`0..1000`); MCP and CLI
@@ -440,8 +468,11 @@ sh scripts/portal-e2e.sh            # needs built ./blood-drive
 5. **Remaining overlay/stop polish**: verify macOS AppKit overlay/stop helpers
    on real macOS hardware, add native X11 overlay fallback, optional
    GlobalShortcuts portal support, compositor hotplug and per-output coordinates.
-6. **Safety polish**: region-scoped OCR secrets filter, per-action undo where
-   available, optional redaction of screenshots before upload.
+6. **Remaining safety work**: OCR/window-aware automatic redaction (current
+   redaction is user-configured rectangles only), token-format heuristics
+   beyond the built-in high-confidence patterns, and undo for typing/clicks
+   (only last-scroll undo is reliably reversible today). See
+   [`docs/SAFETY.md`](docs/SAFETY.md) for the current threat model and limits.
 
 ## Security notes
 
@@ -450,7 +481,22 @@ sh scripts/portal-e2e.sh            # needs built ./blood-drive
   `desktop_locate` or `desktop_verify` call). Supplied `image_path`/`image_url`
   images are sent to the configured provider only by locate/verify; local OCR
   runs tesseract on this machine with no network request and no provider keys.
+  Configure `BLOOD_DRIVE_REDACT_REGIONS` / `--redact` for sensitive rectangles;
+  redaction is applied before provider upload and in observe/MCP images, but
+  anything outside the rectangles is still visible to the model.
+- Secret-like typed text (API keys, private-key blocks, `password=...`, Bearer
+  tokens, Luhn-valid card numbers, etc.) is redacted in history/logs, needs
+  explicit approval in agent `ask`/`smart` mode and is refused in `auto`/MCP
+  live mode. Normal UI text such as "password field" is not blocked; see
+  `docs/SAFETY.md` for false-positive/negative limits.
 - Do not put API keys in argv; use env or a private `.env`. Never commit `.env`.
+  `doctor`/startup warn on group/world-readable `.env`/config/audit files and
+  symlinked secret files; config loading refuses symlinked `.env` files.
+- Optional `BLOOD_DRIVE_AUDIT_LOG` records redacted action/step metadata, never
+  screenshots, prompts, keys or raw typed text. It is created `0600` (POSIX) and
+  refuses symlinks, but is local and not tamper-proof. See `docs/SAFETY.md`.
+- `undo` / `desktop_undo` only reverses the most recent scroll action; typing,
+  clicks, drags and key presses cannot be generically undone.
 - Public providers must use HTTPS; cleartext `http://` base URLs are accepted
   only for loopback hosts.
 - `/dev/uinput` access allows injecting arbitrary input into the session; grant

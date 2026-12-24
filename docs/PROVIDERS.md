@@ -596,6 +596,16 @@ never execute a parsed action without going through the approval/safety gate.
   `key` in URL query strings; use headers only.
 - `.env`, config files and bridge discovery files must be private (0600, dir
   0700); refuse symlinked config/secret files. Never commit `.env` or keys.
+  `doctor`/startup warn about group/world-readable or symlinked `.env`/config/
+  audit files (POSIX mode bits; Windows ACLs are outside this check).
+- Provider/request error snippets are passed through the same redactor as
+  logs (secret assignments/tokens and `data:image/...;base64,...` payloads are
+  masked); never print headers, keys or request bodies.
+- Secret-like typed text (`sk-...`, `ghp_...`, `AKIA...`, private-key blocks,
+  `password=...`, Bearer tokens, Luhn-valid card numbers) is a safety-floor
+  item, not normal typing: agent `ask`/`smart` prompts show only the redacted
+  description before explicit confirmation, `auto` refuses it, and MCP/CLI
+  live action lists reject it. See `docs/SAFETY.md`.
 - Do not reuse credentials across providers or base URLs; clear in-memory keys
   on provider switch. HTTP redirects for provider calls should be disabled or
   restricted to same origin to avoid credential forwarding.

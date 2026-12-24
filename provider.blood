@@ -76,7 +76,9 @@ fn pj_u64(v: std.json.Value, key: str) -> u64 {
 }
 
 fn snippet(text: str, limit: u64) -> str {
-    let t: str = text.trim().clone()
+    // Provider error snippets may echo request data or tokens; redact first.
+    let safe: str = redact_text(text.clone())
+    let t: str = safe.trim().clone()
     if t.len() <= limit { t } else { t[0..t.floor_char_boundary(limit)].clone() }
 }
 

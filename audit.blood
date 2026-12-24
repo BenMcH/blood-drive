@@ -1,0 +1,104 @@
+namespace blood_drive
+
+// Privacy-preserving local JSONL activity log. Records redacted action
+// descriptions, timestamps, provider/model labels, status and token counts;
+// never screenshots, pixels, prompts, goals, API keys or raw typed text.
+
+fn audit_parent(path: str) -> str {
+    let last: u64 = 0u64
+    let found: bool = false
+    for i in 0..path.len() {
+        let b: u8 = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last = i
+            found = true
+        }
+    }
+    if !found { return "".clone() }
+    if last == 0u64 { return "/".clone() }
+    path[0..last].clone()
+}
+
+fn audit_open(path: str) -> std.os.Fd needs { std.sys.Fs } fails { ToolError } {
+    let p: str = path.trim().clone()
+    if p.is_empty() { fail tool_error("empty audit log path") }
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(p.clone())?) } catch { std.sys.IoError { .. } => .None }
+    if st_opt is .Some(st) {
+        match st.kind {
+            .Symlink => fail tool_error("refusing symlinked audit log: ${p}"),
+            .File => (),
+            _ => fail tool_error("audit log is not a regular file: ${p}"),
+        }
+    } else {
+        let parent: str = audit_parent(p.clone())
+        if !parent.is_empty() {
+            let pexists: bool = try { std.sys.Fs.exists(parent.clone())? } catch { std.sys.IoError { .. } => false }
+            if !pexists {
+                let created: bool = try {
+                    std.sys.Fs.create_dir_mode(parent.clone(), 0o700u32)?
+                    true
+                } catch { std.sys.IoError { .. } => try { std.sys.Fs.make_dir_all(parent.clone())?; true } catch { std.sys.IoError { .. } => false } }
+                if !created { fail tool_error("could not create audit log directory: ${parent}") }
+            }
+        }
+    }
+    let op: std.path.OsPath = std.path.OsPath.from_str(p.clone())
+    let fd: std.os.Fd = try { std.sys.Fs.open_mode_os(op, .Append, 0o600u32)? } catch { std.sys.IoError { .. } => fail tool_error("could not open audit log: ${p}") }
+    let chmod_ok: bool = try { std.sys.set_file_mode(fd, 0o600u32)?; true } catch { std.sys.IoError { .. } => false }
+    if !chmod_ok && !std.os.windows() {
+        std.sys.close_quiet(move fd)
+        fail tool_error("could not set audit log permissions to 0600: ${p}")
+    }
+    fd
+}
+
+/// Validate/create an audit log path with private permissions (0600 POSIX).
+pub fn audit_init(path: str) needs { std.sys.Fs } fails { ToolError } {
+    if path.trim().is_empty() { return () }
+    let fd: std.os.Fd = audit_open(path.clone())?
+    std.sys.close_quiet(move fd)
+}
+
+/// Append one JSON line to the audit log; refuses symlinks/non-regular files.
+pub fn audit_append(path: str, line: str) needs { std.sys.Fs } fails { ToolError } {
+    if path.trim().is_empty() { return () }
+    let fd: std.os.Fd = audit_open(path.clone())?
+    let bytes: Vec<u8> = []
+    for i in 0..line.len() { bytes.push(line.byte(i)) }
+    bytes.push(10u8)
+    let ok: bool = try { std.sys.Fs.write_all(fd, bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.close_quiet(move fd)
+    if !ok { fail tool_error("could not write audit log: ${path.trim()}") }
+}
+
+fn audit_safe_field(text: str, limit: u64) -> str {
+    let red: str = redact_text(text.clone())
+    let trimmed: str = red.trim().clone()
+    if trimmed.len() <= limit { trimmed } else { trimmed[0..trimmed.floor_char_boundary(limit)].clone() }
+}
+
+pub fn audit_record_json(event: str, step: u64, provider: str, model: str, action: str, status: str, error: str, tokens_in: u64, tokens_out: u64) -> str needs { std.sys.Clock } {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: std.time.wall_ns() }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("ts", std.time.format_rfc3339(ts))
+    w.field_str("event", audit_safe_field(event.clone(), 40u64))
+    w.field_u64("step", step)
+    w.field_str("provider", audit_safe_field(provider.clone(), 80u64))
+    w.field_str("model", audit_safe_field(model.clone(), 120u64))
+    w.field_str("action", audit_safe_field(action.clone(), 300u64))
+    w.field_str("status", audit_safe_field(status.clone(), 60u64))
+    w.field_str("error", audit_safe_field(error.clone(), 240u64))
+    w.field_u64("tokens_in", tokens_in)
+    w.field_u64("tokens_out", tokens_out)
+    w.end_object()
+    w.finish()
+}
+
+/// Append a redacted audit record when a path is configured. Returns an error
+/// message instead of failing the caller, so logging never breaks control flow.
+pub fn audit_try(path: str, event: str, step: u64, provider: str, model: str, action: str, status: str, error: str, tokens_in: u64, tokens_out: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if path.trim().is_empty() { return .None }
+    let line: str = audit_record_json(event.clone(), step, provider.clone(), model.clone(), action.clone(), status.clone(), error.clone(), tokens_in, tokens_out)
+    try { audit_append(path.clone(), line)?; .None } catch { ToolError { message } => .Some(message) }
+}
