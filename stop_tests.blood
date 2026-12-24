@@ -13,8 +13,25 @@ test "stop marker timestamp comparisons" {
 test "linux overlay backend selection" {
     assert pick_overlay(.Linux, .Wayland, "sway", "") == "layer-shell"
     assert pick_overlay(.Linux, .Wayland, "gnome", "") == "none"
-    assert pick_overlay(.Linux, .X11, "x11", "") == "none"
+    assert pick_overlay(.Linux, .X11, "x11", "") == "x11-overlay"
+    assert pick_overlay(.Linux, .X11, "gnome", "") == "x11-overlay"
     assert pick_overlay(.Linux, .X11, "x11", "layer-shell") == "layer-shell"
+    assert pick_overlay(.Linux, .X11, "x11", "none") == "none"
+}
+
+test "x11 overlay helper and socket selection" {
+    assert linux_overlay_helper_path_for("layer-shell", "", "") == "helpers/bd-overlay"
+    assert linux_overlay_helper_path_for("layer-shell", "/x11", "/generic") == "/generic"
+    assert linux_overlay_helper_path_for("x11-overlay", "", "") == "helpers/bd-x11-overlay"
+    assert linux_overlay_helper_path_for("x11-overlay", "/x11", "") == "/x11"
+    assert linux_overlay_helper_path_for("x11-overlay", "/x11", "/generic") == "/x11"
+    assert linux_overlay_helper_path_for("x11-overlay", "", "/generic") == "/generic"
+    assert overlay_socket_path_choice("layer-shell", "", "/run/user/1000", "/tmp/fb") == "/run/user/1000/blood-drive-overlay.sock"
+    assert overlay_socket_path_choice("x11-overlay", "", "/run/user/1000", "/tmp/fb") == "/run/user/1000/blood-drive-x11-overlay.sock"
+    assert overlay_socket_path_choice("x11-overlay", "/custom.sock", "/run/user/1000", "/tmp/fb") == "/custom.sock"
+    assert overlay_socket_path_choice("layer-shell", "/custom.sock", "", "/tmp/fb") == "/custom.sock"
+    assert overlay_socket_path_choice("layer-shell", "", "", "/tmp/fb") == "/tmp/fb/overlay.sock"
+    assert overlay_socket_path_choice("x11-overlay", "", "  ", "/tmp/fb") == "/tmp/fb/x11-overlay.sock"
 }
 
 test "overlay daemon argv and command protocol helpers" {

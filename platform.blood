@@ -130,7 +130,7 @@ fn pick_overlay(kind: PlatformKind, session_kind: SessionKind, desktop: str, ove
     if kind == .Fake { return "fake".clone() }
     if kind == .Macos { return "macos-overlay".clone() }
     if kind == .Windows { return "windows-overlay".clone() }
-    if session_kind == .X11 { return "none".clone() }
+    if session_kind == .X11 { return "x11-overlay".clone() }
     if session_kind == .Wayland {
         if desktop.contains("sway") || desktop.contains("hypr") || desktop.contains("wlroots") || desktop.contains("river") || desktop.contains("kde") || desktop.contains("plasma") {
             return "layer-shell".clone()
@@ -198,6 +198,19 @@ pub fn detect_platform(capture_override: str, input_override: str, overlay_overr
         } else {
             notes.push("portal stream: GStreamer missing (portal capture uses Screenshot only)")
         }
+    }
+    if kind == .Linux && session_kind == .X11 {
+        let helper_env: str = if std.sys.Env.var("BLOOD_DRIVE_X11_OVERLAY_HELPER") is .Some(v) && !v.trim().is_empty() {
+            v.trim().clone()
+        } else if std.sys.Env.var("BLOOD_DRIVE_OVERLAY_HELPER") is .Some(v) && !v.trim().is_empty() {
+            v.trim().clone()
+        } else {
+            "helpers/bd-x11-overlay".clone()
+        }
+        if !exists_quiet(helper_env.clone()) {
+            notes.push("X11 overlay helper not found at ${helper_env} (build with sh helpers/build-x11-overlay.sh or set BLOOD_DRIVE_X11_OVERLAY_HELPER)")
+        }
+        notes.push("X11 input uses xdotool/XTEST; native Wayland windows under XWayland may not be covered by the X11 overlay")
     }
     if kind == .Windows {
         let has_powershell: bool = has_tool(tools.clone(), "powershell.exe") || has_tool(tools.clone(), "powershell") || has_tool(tools.clone(), "pwsh") || has_tool(tools.clone(), "pwsh.exe")

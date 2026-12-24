@@ -101,11 +101,6 @@ fn capture_ffmpeg(info: PlatformInfo, crop: Option<Region>) -> CaptureResult nee
     result_from_bytes(out.stdout, r.width.to_u64(), r.height.to_u64(), "ffmpeg-x11grab")
 }
 
-fn helper_path(env_name: str, fallback: str) -> str needs { std.sys.Env } {
-    if std.sys.Env.var(env_name) is .Some(p) && !p.trim().is_empty() { return p.trim().clone() }
-    fallback.clone()
-}
-
 fn capture_portal(crop: Option<Region>) -> CaptureResult needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
     if crop is .Some(_) { fail tool_error("portal screenshot does not support region capture yet") }
     let script: str = portal_helper_script()
@@ -436,19 +431,39 @@ fn portal_execute(view: Region, px: Action) needs { std.sys.Env, std.sys.Fs, std
     portal_input_execute(view, px)?
 }
 
-fn overlay_helper_path() -> str needs { std.sys.Env } {
-    helper_path("BLOOD_DRIVE_OVERLAY_HELPER", "helpers/bd-overlay")
+/// Pure helper-path selection for a Linux overlay backend. X11 has its own
+/// helper (and optional X11-specific override); the generic helper override
+/// remains a fallback for both backends.
+pub fn linux_overlay_helper_path_for(backend: str, x11_override: str, generic_override: str) -> str {
+    let xo: str = x11_override.trim().clone()
+    let go: str = generic_override.trim().clone()
+    if backend == "x11-overlay" {
+        if !xo.is_empty() { return xo }
+        if !go.is_empty() { return go }
+        return "helpers/bd-x11-overlay".clone()
+    }
+    if !go.is_empty() { return go }
+    "helpers/bd-overlay".clone()
+}
+
+fn overlay_helper_path(backend: str) -> str needs { std.sys.Env } {
+    let x11_override: str = std.sys.Env.var("BLOOD_DRIVE_X11_OVERLAY_HELPER") ?? ""
+    let generic_override: str = std.sys.Env.var("BLOOD_DRIVE_OVERLAY_HELPER") ?? ""
+    linux_overlay_helper_path_for(backend, x11_override, generic_override)
 }
 
 pub fn linux_annotate(name: str, view: Region, actions: Vec<Action>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { ToolError } {
-    let _ = name;
     let _ = view;
-    let helper: str = overlay_helper_path()
-    let sock: str = overlay_socket_path()
+    let backend: str = if name.is_empty() { "layer-shell".clone() } else { name.clone() };
+    if backend != "x11-overlay" && backend != "layer-shell" {
+        fail tool_error("unsupported Linux overlay backend: ${backend}")
+    }
+    let helper: str = overlay_helper_path(backend.clone())
+    let sock: str = overlay_socket_path_for(backend)
     overlay_apply_actions(helper, sock, actions)?
 }
 
 pub fn linux_overlay_clear(info: PlatformInfo) needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
-    let _ = info;
-    overlay_shutdown_best_effort()
+    let sock: str = overlay_socket_path_for(info.overlay_backend.clone())
+    overlay_shutdown_best_effort_at(sock)
 }

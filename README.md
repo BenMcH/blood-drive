@@ -50,7 +50,8 @@ Verified on this repository's Ubuntu 24.04 test host:
 | Linux input via xdg-desktop-portal **RemoteDesktop** helper | implemented; verified against a fake D-Bus portal + persistent CLI session; live GNOME/KDE still unverified |
 | Linux portal **ScreenCast + PipeWire** live frames | implemented (`portal-stream`); GStreamer elements detected + frame path unit-tested; real PipeWire stream not verified end-to-end here |
 | Persistent click-through overlay daemon (Wayland layer-shell) | verified in headless Sway: accumulate/clear/TTL/text, socket `0600`, env hygiene |
-| On-screen text annotations (`overlay_text`/`caption`) | verified (Blood tests + headless Sway pixel diff/TTL) |
+| Persistent click-through overlay daemon (native X11 override-redirect + XShape) | verified under Xvfb (no compositor, shaped fallback): mark/arrow/draw/text, accumulate/TTL/clear/stop/idle/one-shot, empty `ShapeInput` click-through, socket `0600`, env hygiene; forced ARGB visual renders; real compositor alpha unverified |
+| On-screen text annotations (`overlay_text`/`caption`) | verified (Blood tests + headless Sway and Xvfb pixel diff/TTL) |
 | Emergency stop (`blood-drive stop` + compositor hooks) | verified agent/MCP polling + headless Sway clear; X11 double-Esc helper verified under Xvfb; Wayland uses compositor binds |
 | GNOME native Wayland overlay | not supported (GNOME lacks layer-shell); use frame annotation/guide-only |
 | macOS capture via `screencapture` CLI | implemented; pure command tests on Linux; not run on macOS hardware |
@@ -86,9 +87,10 @@ Read the research and design notes in [`docs/`](docs/):
   integrity-level/UIPI and DPI notes, capture/input/overlay/AX mapping,
   environment overrides and honest verification status (unverified on Windows
   hardware).
-- [`docs/OVERLAYS.md`](docs/OVERLAYS.md) — persistent overlay daemon protocol,
-  TTLs, on-screen text, click-through behavior, GNOME fallback, emergency stop
-  per OS/compositor, and env vars.
+- [`docs/OVERLAYS.md`](docs/OVERLAYS.md) — persistent overlay daemon protocol
+  (Wayland layer-shell + native X11 override-redirect/XShape), TTLs, on-screen
+  text, click-through behavior/transparency fallback, GNOME fallback, emergency
+  stop per OS/compositor, and env vars.
 - [`docs/MCP.md`](docs/MCP.md) — MCP boundary, tool schemas and reference notes.
 - [`docs/SAFETY.md`](docs/SAFETY.md) — screenshot redaction, secret-like
   typed-text policy, scroll undo limits, audit log format/privacy and secret
@@ -116,6 +118,13 @@ Optional overlay daemon helper (Wayland layer-shell; needs `libwayland-dev`,
 
 ```sh
 sh helpers/build-overlay.sh
+```
+
+Optional native X11 overlay daemon helper (override-redirect + XShape + Cairo;
+needs `libx11-dev`, `libxext-dev`, `libxrender-dev`, `libcairo2-dev`, `clang`):
+
+```sh
+sh helpers/build-x11-overlay.sh
 ```
 
 Optional X11 double-Esc emergency-stop helper (needs `libx11-dev`/XKBlib):
@@ -298,7 +307,10 @@ Precedence: CLI flags > process environment > `.env` (or
 | `BLOOD_DRIVE_MCP_ALLOW_LIVE` | `1` to permit MCP `live:true` |
 | `BLOOD_DRIVE_OVERLAY_TTL_MS` | default per-shape TTL in ms on the persistent overlay (`0`/unset = persist until clear) |
 | `BLOOD_DRIVE_OVERLAY_LINGER_MS` | legacy alias for `BLOOD_DRIVE_OVERLAY_TTL_MS` when that is unset |
-| `BLOOD_DRIVE_OVERLAY_SOCKET` | overlay daemon Unix socket (default `$XDG_RUNTIME_DIR/blood-drive-overlay.sock`) |
+| `BLOOD_DRIVE_OVERLAY_HELPER` | Linux overlay helper override (default `helpers/bd-overlay` for Wayland; generic fallback for X11 when the X11-specific override is unset) |
+| `BLOOD_DRIVE_X11_OVERLAY_HELPER` | native X11 overlay helper override (default `helpers/bd-x11-overlay`) |
+| `BLOOD_DRIVE_X11_OVERLAY_MODE` | X11 overlay transparency mode: `auto` (ARGB with compositor, else shaped fallback), `argb`, `shape` |
+| `BLOOD_DRIVE_OVERLAY_SOCKET` | overlay daemon Unix socket override for both backends (default `$XDG_RUNTIME_DIR/blood-drive-overlay.sock` Wayland / `blood-drive-x11-overlay.sock` X11) |
 | `BLOOD_DRIVE_OVERLAY_IDLE_SECONDS` | idle timeout for the overlay daemon (default 900, `0` disables) |
 | `BLOOD_DRIVE_STOP_FILE` | emergency stop marker (default `$XDG_RUNTIME_DIR/blood-drive-stop`) |
 | `OPENAI_REALTIME_MODEL`, `OPENAI_REALTIME_VOICE` | live Realtime model (default `gpt-realtime`) and audio voice (default `alloy`) |
@@ -412,11 +424,13 @@ agent.blood       capture -> model -> approve -> execute loop + audit/secret flo
 mcp.blood         MCP schemas, tools and JSON-RPC dispatch (locate/verify/OCR, undo, stop)
 transport.blood   stdio line/framing loop
 helpers/bd-overlay.c   C Wayland layer-shell + cairo persistent click-through overlay daemon
+helpers/bd-x11-overlay.c  C X11 override-redirect + XShape + cairo persistent click-through overlay daemon
 helpers/bd-x11-stop.c  C X11 XGrabKey double-Esc emergency-stop helper
 helpers/portal_bridge.py  portal Screenshot/RemoteDesktop/PipeWire JSON helper (python3-gi)
 helpers/live_frame.py     live frame resize + 8-digit footer tagger (stdlib, optional Pillow)
 helpers/live_audio.py     best-effort PCM16 24 kHz mic/speaker bridge helper
 helpers/build-overlay.sh  builds helpers/bd-overlay
+helpers/build-x11-overlay.sh builds helpers/bd-x11-overlay
 helpers/build-x11-stop.sh builds helpers/bd-x11-stop
 helpers/macos/bd-macos-input.m    C CoreGraphics input + AX tree helper
 helpers/macos/bd-macos-overlay.m  ObjC AppKit persistent click-through overlay daemon
@@ -426,7 +440,7 @@ helpers/windows/bd-windows-capture.ps1  PowerShell WinForms/System.Drawing scree
 helpers/windows/bd-windows-input.ps1    PowerShell Add-Type SendInput/SetCursorPos input
 helpers/windows/bd-windows-overlay.ps1  PowerShell WPF click-through overlay (PID-file clear)
 helpers/windows/bd-windows-ax.ps1       PowerShell UIAutomation tree dump
-scripts/          probes, mock provider(s), mock Realtime WS server, portal/agent/wayland/live/stop e2e scripts, udev helper
+scripts/          probes, mock provider(s), mock Realtime WS server, portal/agent/wayland/x11-overlay/live/stop e2e scripts, udev helper
 tests/            fake D-Bus portal, Python helper and MCP locate/verify/OCR integration tests
 safety_tests.blood unit tests for redaction, secret policy, undo, audit and perms
 ```
@@ -458,6 +472,10 @@ sh scripts/live-e2e.sh
 sh scripts/wayland-e2e.sh
 # Plus kernel-level uinput verification (requires sudo for /dev/uinput)
 sh scripts/wayland-e2e.sh --with-input
+
+# Native X11 overlay under Xvfb: click-through ShapeInput, mark/arrow/draw/text,
+# TTL/clear/stop/idle/one-shot, socket/env checks, shaped + forced-ARGB rendering
+sh scripts/x11-overlay-e2e.sh
 
 # Emergency stop: agent loop interruption, MCP stop gate, X11 double-Esc (Xvfb)
 sh scripts/stop-e2e.sh
@@ -495,7 +513,9 @@ sh scripts/portal-e2e.sh            # needs built ./blood-drive
    remaining work is hosted vision verification, live GNOME/KDE + real PipeWire
    stream checks, multi-monitor selection/DPI and broader OCR language probes.
 5. **Remaining overlay/stop polish**: verify macOS AppKit overlay/stop helpers
-   on real macOS hardware, add native X11 overlay fallback, optional
+   on real macOS hardware, validate X11 ARGB compositor alpha blending on a
+   real composited X11 desktop/WM (Xvfb verifies the shaped fallback and forced
+   ARGB rendering), add X11 multi-monitor/per-output mapping, optional
    GlobalShortcuts portal support, compositor hotplug and per-output coordinates.
 6. **Remaining safety work**: OCR/window-aware automatic redaction (current
    redaction is user-configured rectangles only), token-format heuristics

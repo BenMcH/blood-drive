@@ -4,6 +4,7 @@ target/
 /blood-drive
 .blood-drive/
 helpers/bd-overlay
+helpers/bd-x11-overlay
 helpers/bd-x11-stop
 helpers/macos/bd-macos-input
 helpers/macos/bd-macos-overlay

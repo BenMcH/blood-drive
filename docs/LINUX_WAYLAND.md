@@ -513,17 +513,20 @@ Minimal client flow:
 
 ### 5.2 X11 overlay
 
-- Create an override-redirect `ARGB32` (32-bit visual, composite manager required for real
-  transparency) window: `override_redirect=True`, set `_NET_WM_WINDOW_TYPE` to
-  `_NET_WM_WINDOW_TYPE_OVERLAY` (or `_NET_WM_WINDOW_TYPE_DOCK`),
-  `_NET_WM_STATE` = `_NET_WM_STATE_ABOVE` + `_NET_WM_STATE_SKIP_TASKBAR` +
-  `_NET_WM_STATE_SKIP_PAGER`, input hint false.
-- Click-through: `XShapeCombineRectangles(dpy, win, ShapeInput, 0, 0, NULL, 0, ShapeSet,
-  Unsorted)` with zero rectangles (and forward events to root if needed). Draw with Cairo/XRender
-  on the ARGB window; call `XFlush`.
-- Without a compositor, ARGB transparency degrades (black/opaque); fall back to outlined overlay or
-  in-frame annotations. XWayland override-redirect windows have stacking/focus limitations and do
-  not reliably cover native Wayland windows on GNOME.
+Implemented as `helpers/bd-x11-overlay.c` (built with `sh helpers/build-x11-overlay.sh`); see
+[`OVERLAYS.md`](OVERLAYS.md) for the protocol, env vars and verification status.
+
+- Creates one borderless override-redirect (`override_redirect=True`) window per X screen covering
+  the root, sets `_NET_WM_WINDOW_TYPE_OVERLAY` / `_NET_WM_BYPASS_COMPOSITOR`, maps/raises it, and
+  draws with Cairo. With a compositing manager (`_NET_WM_CM_<screen>`) and a 32-bit ARGB visual it
+  uses a transparent ARGB window (XRender).
+- Click-through in both modes:
+  `XShapeCombineRectangles(dpy, win, ShapeInput, 0, 0, NULL, 0, ShapeSet, Unsorted)` (zero rects).
+- Without a compositor, ARGB transparency degrades (black/opaque). The daemon then falls back to an
+  opaque window whose `ShapeBounding` mask is derived from the Cairo alpha render, so only
+  annotation pixels are visible and the rest of the desktop shows through. XWayland
+  override-redirect windows still have stacking/focus limitations and do not reliably cover native
+  Wayland windows on GNOME; X11 input remains xdotool/XTEST.
 
 ### 5.3 GNOME fallback and recommended helper
 
@@ -533,10 +536,9 @@ Minimal client flow:
   to the model/UI, or a normal toplevel window the user opens) and mark overlay capability false.
   A GNOME Shell extension is out of scope for a small helper.
 - Current implementation and protocol: see [`OVERLAYS.md`](OVERLAYS.md)
-  (persistent layer-shell daemon, text annotations/TTL, emergency stop).
-- Recommended implementation: a single C helper `helpers/bd-overlay.c` supporting Wayland
-  layer-shell (primary) and X11 override-redirect (second build path or runtime branch based on
-  `WAYLAND_DISPLAY`):
+  (persistent Wayland layer-shell daemon `helpers/bd-overlay.c`, persistent X11 daemon
+  `helpers/bd-x11-overlay.c`, text annotations/TTL, emergency stop).
+- Reference implementation notes: a C helper per display server sharing the same protocol:
   - **Wayland libs**: `libwayland-client`, `libcairo` (draw), `wayland-scanner`; `pkg-config --cflags
     --libs wayland-client cairo`. Generate `wlr-layer-shell-unstable-v1-client-protocol.h` and
     `-protocol.c` from the XML (`wayland-scanner client-header` / `private-code`), link them into
@@ -546,9 +548,10 @@ Minimal client flow:
     `helpers/protocols/` (Ubuntu 24.04 has no `wlr-protocols` package; `libwlroots-dev` 0.17.1 is
     available but not needed for raw clients). `wayland-protocols` package provides `xdg-shell`,
     `xdg-output`, etc. if needed.
-  - **Build** (if/when implemented): `cc -O2 -o bd-overlay helpers/bd-overlay.c
-    helpers/protocols/wlr-layer-shell-protocol.c $(pkg-config --cflags --libs wayland-client
-    cairo)`. No wlroots/EGL dependency required for software ARGB `wl_shm` drawing.
+  - **Build**: Wayland `sh helpers/build-overlay.sh` (`wayland-scanner`, `libwayland-dev`,
+    `wayland-protocols`, `libcairo2-dev`); X11 `sh helpers/build-x11-overlay.sh`
+    (`libx11-dev`, `libxext-dev`, `libxrender-dev`, `libcairo2-dev`). No wlroots/EGL dependency
+    required for software ARGB `wl_shm` drawing.
   - **Helper interface**: JSON lines on stdin/stdout (`{"op":"begin","output":...,"width":...,"height":...}`,
     `{"op":"clear"}`, `{"op":"draw","ops":[...]}` with marks/arrows/pointer, `{"op":"close"}`);
     stdout emits `{"ok":true}` / `{"error":"unsupported"}` and exit code 2 on no layer-shell. Keep

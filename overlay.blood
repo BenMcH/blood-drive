@@ -28,9 +28,11 @@ pub fn overlay_env_entries() -> Vec<str> needs { std.sys.Env } {
     overlay_env_push(mut out, "XDG_RUNTIME_DIR", "")
     overlay_env_push(mut out, "WAYLAND_DISPLAY", "")
     overlay_env_push(mut out, "DISPLAY", "")
+    overlay_env_push(mut out, "XAUTHORITY", "")
     overlay_env_push(mut out, "XDG_CURRENT_DESKTOP", "")
     overlay_env_push(mut out, "XDG_SESSION_TYPE", "")
     overlay_env_push(mut out, "LANG", "")
+    overlay_env_push(mut out, "BLOOD_DRIVE_X11_OVERLAY_MODE", "")
     out
 }
 
@@ -46,13 +48,30 @@ fn overlay_fallback_dir() -> str needs { std.sys.Env } {
     "${base}/blood-drive-${user}"
 }
 
-pub fn overlay_socket_path() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("BLOOD_DRIVE_OVERLAY_SOCKET") is .Some(v) && !v.trim().is_empty() {
-        return v.trim().clone()
+pub fn overlay_socket_path_choice(backend: str, override: str, runtime: str, fallback_dir: str) -> str {
+    let ov: str = override.trim().clone()
+    if !ov.is_empty() { return ov }
+    let rt: str = runtime.trim().clone()
+    let x11: bool = backend == "x11-overlay"
+    if !rt.is_empty() {
+        if x11 { return "${rt}/blood-drive-x11-overlay.sock" }
+        return "${rt}/blood-drive-overlay.sock"
     }
-    let runtime: str = (std.sys.Env.var("XDG_RUNTIME_DIR") ?? "").trim()
-    if !runtime.is_empty() { return "${runtime}/blood-drive-overlay.sock" }
-    "${overlay_fallback_dir()}/overlay.sock"
+    if x11 { return "${fallback_dir}/x11-overlay.sock" }
+    "${fallback_dir}/overlay.sock"
+}
+
+/// Control socket path for a specific overlay backend. Wayland uses
+/// `blood-drive-overlay.sock`; X11 uses `blood-drive-x11-overlay.sock` so both
+/// daemons can coexist. BLOOD_DRIVE_OVERLAY_SOCKET overrides either.
+pub fn overlay_socket_path_for(backend: str) -> str needs { std.sys.Env } {
+    let override: str = std.sys.Env.var("BLOOD_DRIVE_OVERLAY_SOCKET") ?? ""
+    let runtime: str = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    overlay_socket_path_choice(backend, override, runtime, overlay_fallback_dir())
+}
+
+pub fn overlay_socket_path() -> str needs { std.sys.Env } {
+    overlay_socket_path_for("")
 }
 
 fn env_first(name: str, fallback: str) -> str needs { std.sys.Env } {
@@ -95,7 +114,7 @@ fn overlay_send_once(sock_path: str, commands: str) -> bool needs { std.sys.Unix
 
 fn overlay_spawn_daemon(helper: str, sock: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
     if !try { std.sys.Fs.exists(helper.clone())? } catch { std.sys.IoError { .. } => false } {
-        fail tool_error("overlay helper not found at ${helper} (build with helpers/build-overlay.sh / helpers/macos/build-helper.sh or set BLOOD_DRIVE_OVERLAY_HELPER)")
+        fail tool_error("overlay helper not found at ${helper} (build with helpers/build-overlay.sh / helpers/build-x11-overlay.sh / helpers/macos/build-helper.sh or set BLOOD_DRIVE_OVERLAY_HELPER / BLOOD_DRIVE_X11_OVERLAY_HELPER)")
     }
     let argv: Vec<str> = overlay_daemon_spawn_argv(helper, sock, overlay_default_ttl_text(), overlay_idle_seconds_text())
     let cmd: std.sys.Command = std.sys.command("/bin/sh")
@@ -143,12 +162,17 @@ pub fn overlay_send_best_effort(sock: str, commands: str) needs { std.sys.Unix, 
     ()
 }
 
-/// Clear and shut down any running overlay daemon (stop/desktop_stop path).
-pub fn overlay_shutdown_best_effort() needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
-    let sock: str = overlay_socket_path()
+/// Clear and shut down any running overlay daemon at a known socket.
+pub fn overlay_shutdown_best_effort_at(sock: str) needs { std.sys.Unix, std.sys.Net } {
     if sock.is_empty() { return () }
     let _ = overlay_send_once(sock, "clear\nquit\n")
     ()
+}
+
+/// Clear and shut down any running overlay daemon (stop/desktop_stop path).
+pub fn overlay_shutdown_best_effort() needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
+    let sock: str = overlay_socket_path()
+    overlay_shutdown_best_effort_at(sock)
 }
 
 fn overlay_clean_label(label: str) -> str {

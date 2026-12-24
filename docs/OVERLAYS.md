@@ -1,15 +1,16 @@
 # Persistent overlays, text annotations, and emergency stop
 
 This document covers the click-through annotation overlay daemon (Linux
-Wayland layer-shell and macOS AppKit), the on-screen text annotation action,
-and the emergency-stop / takeover path (`blood-drive stop` and optional global
-hotkey helpers).
+Wayland layer-shell, native X11 override-redirect, and macOS AppKit), the
+on-screen text annotation action, and the emergency-stop / takeover path
+(`blood-drive stop` and optional global hotkey helpers).
 
 ## 1. Persistent overlay daemon
 
 ### 1.1 Process model
 
-`helpers/bd-overlay` (Linux, `zwlr_layer_shell_v1` + Cairo) and
+`helpers/bd-overlay` (Linux Wayland, `zwlr_layer_shell_v1` + Cairo),
+`helpers/bd-x11-overlay` (Linux X11, override-redirect + XShape + Cairo) and
 `helpers/macos/bd-macos-overlay` (macOS, transparent AppKit window) run as one
 long-lived daemon per user/session instead of spawning a one-shot window per
 annotation call.
@@ -23,19 +24,21 @@ annotation call.
   immediately and redraws a transparent layer without restarting the daemon.
 - `blood-drive stop` / MCP `desktop_stop` send `clear` and shut the daemon down
   (the next annotation auto-starts a fresh one).
-- If the compositor destroys the overlay layer surface (session end/logout) or
-  the daemon receives `SIGTERM`/`SIGINT`, it exits and removes its socket file.
+- If the compositor/X server destroys the overlay (session end/logout) or the
+  daemon receives `SIGTERM`/`SIGINT`, it exits and removes its socket file.
 - The daemon exits after an idle timeout (default 900 s, reset by commands;
   `BLOOD_DRIVE_OVERLAY_IDLE_SECONDS`, `0` disables).
 
 ### 1.2 Socket path and security
 
-Default control socket:
+Default control socket per backend (so Wayland and X11 daemons can coexist):
 
-- `$XDG_RUNTIME_DIR/blood-drive-overlay.sock`
+- Wayland layer-shell: `$XDG_RUNTIME_DIR/blood-drive-overlay.sock`
+- X11: `$XDG_RUNTIME_DIR/blood-drive-x11-overlay.sock`
 - fallback when `XDG_RUNTIME_DIR` is unset:
-  `$TMPDIR/blood-drive-$USER/overlay.sock` (or `/tmp/...`)
-- override: `BLOOD_DRIVE_OVERLAY_SOCKET`
+  `$TMPDIR/blood-drive-$USER/overlay.sock` (Wayland) or
+  `$TMPDIR/blood-drive-$USER/x11-overlay.sock` (X11), or `/tmp/...`
+- override: `BLOOD_DRIVE_OVERLAY_SOCKET` (applies to both backends)
 
 The daemon creates a missing parent directory with mode `0700` (an existing
 runtime directory is left as is), binds the socket with `umask 077` and chmods
@@ -45,14 +48,31 @@ successfully.
 
 The daemon is started with an explicit minimal environment (`PATH`, `HOME`,
 `USER`, `LOGNAME`, `TMPDIR`, `XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY`, `DISPLAY`,
-`XDG_CURRENT_DESKTOP`, `XDG_SESSION_TYPE`, `LANG`). Provider keys such as
-`OPENAI_API_KEY` / `BLOOD_DRIVE_API_KEY` and other parent variables are never
-passed to it.
+`XAUTHORITY`, `XDG_CURRENT_DESKTOP`, `XDG_SESSION_TYPE`, `LANG`,
+`BLOOD_DRIVE_X11_OVERLAY_MODE`). Provider keys such as `OPENAI_API_KEY` /
+`BLOOD_DRIVE_API_KEY` and other parent variables are never passed to it.
 
 Helper binary override:
 
-- Linux: `BLOOD_DRIVE_OVERLAY_HELPER` (default `helpers/bd-overlay`)
+- Linux Wayland: `BLOOD_DRIVE_OVERLAY_HELPER` (default `helpers/bd-overlay`)
+- Linux X11: `BLOOD_DRIVE_X11_OVERLAY_HELPER` (default `helpers/bd-x11-overlay`;
+  `BLOOD_DRIVE_OVERLAY_HELPER` is a generic fallback when the X11-specific
+  variable is unset)
 - macOS: `BLOOD_DRIVE_MACOS_OVERLAY_HELPER` (default `helpers/macos/bd-macos-overlay`)
+
+Build the X11 helper with:
+
+```sh
+sh helpers/build-x11-overlay.sh   # clang, libx11-dev libxext-dev libxrender-dev libcairo2-dev
+```
+
+The X11 helper respects `DISPLAY`, `BLOOD_DRIVE_OVERLAY_SOCKET`,
+`BLOOD_DRIVE_X11_OVERLAY_MODE` (`auto`/`argb`/`shape`) and the same `--daemon`,
+`--socket`, `--ttl-ms`, `--idle-seconds`, `--cmd`, `--file` and `--linger-ms`
+options as the Wayland helper. Blood passes the resolved backend socket
+explicitly on auto-start; when the helper is launched directly without
+`--socket`, it uses `BLOOD_DRIVE_OVERLAY_SOCKET` or the generic
+`$XDG_RUNTIME_DIR/blood-drive-overlay.sock` fallback.
 
 ### 1.3 Protocol
 
@@ -129,9 +149,37 @@ the persistent daemon. `--ttl-ms N` and `--idle-seconds N` configure defaults.
   standard always-on-top click-through window on GNOME; fallback is to annotate
   the captured frame outside the live overlay (model/UI-rendered) and/or run
   guide-only. Do not fake it with normal toplevel windows.
-- **Native X11 overlay** is not implemented (the layer-shell helper requires a
-  Wayland display; default X11 overlay selection is `none`); use Wayland
-  wlroots/Sway/Hyprland/KDE or macOS.
+- **X11 (Linux)**: `pick_overlay` selects `x11-overlay` and
+  `helpers/bd-x11-overlay` connects to `$DISPLAY`. It creates one borderless
+  override-redirect (`override_redirect=1`) topmost window per X screen
+  covering that screen's root window, sets `_NET_WM_WINDOW_TYPE_OVERLAY` /
+  `_NET_WM_BYPASS_COMPOSITOR`, maps and raises it (`XMapRaised` / `XRaiseWindow`
+  on every render), and installs an empty input shape with
+  `XShapeCombineRectangles(..., ShapeInput, ..., NULL, 0, ShapeSet, ...)`.
+  Input is therefore click-through and the overlay never takes keyboard focus.
+  Coordinates are normalized `0..1000` over each screen root and rendered with
+  Cairo.
+  - **Transparency / compositor fallback**: with `BLOOD_DRIVE_X11_OVERLAY_MODE=auto`
+    (default), if a compositing manager owns `_NET_WM_CM_<screen>` and the X
+    server offers a 32-bit ARGB TrueColor visual with an alpha mask through
+    XRender, the helper creates a genuinely transparent 32-bit ARGB window and
+    draws with Cairo/XRender. Without a compositor (plain Xvfb or a
+    non-compositing WM) it falls back to an opaque 24-bit window with a
+    **shaped bounding region**: Cairo renders annotations to an offscreen ARGB
+    surface and the helper sets `ShapeBounding` from the rendered alpha mask,
+    so only annotation pixels are visible and the rest of the desktop shows
+    through untouched. `shape` forces the shaped fallback; `argb` forces the
+    32-bit visual path when available (and falls back to shape if the X server
+    has no ARGB visual). The empty `ShapeInput` click-through region is used in
+    both modes.
+  - **Limitations**: X11 input still uses `xdotool`/XTEST. The overlay is an
+    X11 client; native Wayland windows under XWayland are composited separately
+    and may not be covered by the X11 overlay visually, and XWayland stacking
+    rules apply. Multi-monitor uses one window per X screen; a single X screen
+    spanning several monitors (Xinerama/RandR) gets one root-spanning window
+    with no per-monitor coordinate mapping. Root resizes are followed on
+    ConfigureNotify/expose; hotplug restarts are not required for X screen size
+    changes, but per-output TTL/geometry is not modeled.
 - Region capture (`BLOOD_DRIVE_REGION`) currently does not remap the overlay
   window; overlay coordinates are relative to the full overlay bounds (same
   limitation as the previous one-shot helper).
@@ -269,10 +317,12 @@ silently):
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `BLOOD_DRIVE_OVERLAY` | auto (`layer-shell` on Wayland wlroots/KDE, `macos-overlay`, `none` on GNOME) | overlay backend override |
-| `BLOOD_DRIVE_OVERLAY_HELPER` | `helpers/bd-overlay` | Linux overlay daemon binary |
+| `BLOOD_DRIVE_OVERLAY` | auto (`x11-overlay` on X11, `layer-shell` on Wayland wlroots/KDE, `macos-overlay`, `windows-overlay`, `none` on GNOME Wayland) | overlay backend override |
+| `BLOOD_DRIVE_OVERLAY_HELPER` | `helpers/bd-overlay` | Linux overlay daemon binary (generic fallback for X11 when `BLOOD_DRIVE_X11_OVERLAY_HELPER` is unset) |
+| `BLOOD_DRIVE_X11_OVERLAY_HELPER` | `helpers/bd-x11-overlay` | Linux native X11 overlay daemon binary |
+| `BLOOD_DRIVE_X11_OVERLAY_MODE` | `auto` | X11 overlay transparency mode: `auto` (ARGB when composited, else shaped), `argb`, `shape` |
 | `BLOOD_DRIVE_MACOS_OVERLAY_HELPER` | `helpers/macos/bd-macos-overlay` | macOS overlay daemon binary |
-| `BLOOD_DRIVE_OVERLAY_SOCKET` | `$XDG_RUNTIME_DIR/blood-drive-overlay.sock` | daemon control socket path |
+| `BLOOD_DRIVE_OVERLAY_SOCKET` | `$XDG_RUNTIME_DIR/blood-drive-overlay.sock` (Wayland) / `blood-drive-x11-overlay.sock` (X11) | daemon control socket path override for both backends |
 | `BLOOD_DRIVE_OVERLAY_TTL_MS` | `0` (no expiry) | default per-shape TTL passed to daemon |
 | `BLOOD_DRIVE_OVERLAY_LINGER_MS` | unset | legacy alias used only when `BLOOD_DRIVE_OVERLAY_TTL_MS` is unset (old one-shot default was 4000) |
 | `BLOOD_DRIVE_OVERLAY_IDLE_SECONDS` | `900` | idle shutdown timeout for daemon (`0` disables) |
@@ -284,10 +334,11 @@ silently):
 
 Verified on the Linux test host:
 
-- `BLOOD_CPU=generic blood check`, `blood test` (41 tests including
+- `BLOOD_CPU=generic blood check`, `blood test` (79 tests including
   `overlay_text` parsing/encoding/pixel conversion/aliases, overlay command
-  formatting, stop timestamp comparisons, MCP annotate/stop semantics),
-  `blood lint`, `blood build --release -o blood-drive`.
+  formatting, X11 backend/helper/socket selection, stop timestamp comparisons,
+  MCP annotate/stop semantics), `blood lint`,
+  `blood build --release -o blood-drive`.
 - `sh scripts/wayland-e2e.sh` in headless Sway: persistent daemon reuse (same
   PID across calls), socket mode `0600`/runtime dir `0700`, daemon environment
   excludes provider key sentinels, annotation accumulation across calls,
@@ -298,6 +349,19 @@ Verified on the Linux test host:
   loop during a `wait` action (exit `130`), an MCP server polls the stop flag
   and rejects a live `desktop_act` with `isError:true`, and the X11 double-Esc
   helper triggers `<bin> stop` under Xvfb + xdotool.
+- `sh scripts/x11-overlay-e2e.sh` under Xvfb (800x600, no compositor, so the
+  shaped fallback is exercised): doctor selects `x11-overlay`; stale socket is
+  replaced; daemon pid is reused across annotations; socket mode `0600` and
+  runtime dir `0700`; daemon environment excludes provider key sentinels and
+  carries `DISPLAY`; window is override-redirect, viewable, 800x600, and
+  `XShapeGetRectangles(ShapeInput)` returns 0 rectangles while annotations draw
+  a non-empty `ShapeBounding` mask; mark/arrow/draw/on-screen text render with
+  pixel diffs, accumulate across calls, text expires via TTL, `clear` and
+  `blood-drive stop` restore the root, MCP `desktop_annotate` / `overlay_text`
+  / `clear` / `desktop_stop` work on the X11 backend, idle timeout removes
+  daemon/socket, one-shot `--cmd`/`--file`/`--linger-ms` works, and a forced
+  ARGB visual run renders and cleans up (window alpha blending without a
+  compositor is not asserted).
 - `sh scripts/e2e_fake_agent.sh`, portal Python tests, `scripts/portal-e2e.sh`.
 
 Not verified here:
@@ -305,5 +369,9 @@ Not verified here:
 - macOS helper compilation/behavior on real macOS hardware (`bd-macos-overlay`
   daemon, `bd-macos-stop` event tap, permissions).
 - Real GNOME/KDE Wayland desktop with layer-shell (headless Sway only).
-- Wayland GlobalShortcuts portal, multi-output physical hotplug, X11 native
-  overlay.
+- X11 ARGB compositor alpha blending on a real compositing X11 desktop/WM
+  (Xvfb provides 32-bit visuals but no compositing manager; the default path
+  there is the shaped fallback, and forced ARGB only verifies rendering).
+- X11 multi-monitor/Xinerama per-output mapping and native Wayland-window
+  stacking under XWayland.
+- Wayland GlobalShortcuts portal, multi-output physical hotplug.

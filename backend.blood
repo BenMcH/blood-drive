@@ -65,7 +65,7 @@ pub fn backend_annotate(info: PlatformInfo, view: Region, actions: Vec<Action>) 
         if info.kind == .Windows {
             fail tool_error("no supported Windows overlay backend (PowerShell + WPF click-through overlay helper required)")
         }
-        fail tool_error("no overlay backend for this compositor (Wayland overlay needs layer-shell on KDE/sway/Hyprland; native X11 and GNOME overlays are not supported, use frame annotation/guide-only)")
+        fail tool_error("no overlay backend for this desktop (Wayland overlay needs layer-shell on KDE/sway/Hyprland; GNOME lacks layer-shell; use frame annotation/guide-only)")
     }
     if info.kind == .Windows || name == "windows-overlay" {
         return windows_annotate(name, view, actions)?
