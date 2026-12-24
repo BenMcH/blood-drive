@@ -1,0 +1,312 @@
+namespace blood_drive
+
+// xdg-desktop-portal RemoteDesktop input and ScreenCast/PipeWire frame capture.
+//
+// Blood talks to one long-lived helpers/portal_bridge.py daemon over a Unix
+// socket in $XDG_RUNTIME_DIR. The daemon owns the portal session across
+// separate blood-drive CLI invocations. The helper process gets an explicit
+// minimal environment (never provider keys/secrets) and speaks newline JSON.
+
+fn portal_env_push(mut out: Vec<str>, name: str, fallback: str) needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) {
+        if !v.is_empty() {
+            out.push("${name}=${v}")
+        } else if !fallback.is_empty() {
+            out.push("${name}=${fallback}")
+        }
+    } else if !fallback.is_empty() {
+        out.push("${name}=${fallback}")
+    }
+}
+
+/// Explicit minimal environment for the portal helper. Provider keys and other
+/// process environment variables are deliberately omitted.
+pub fn portal_env_entries() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    portal_env_push(mut out, "PATH", "/usr/local/bin:/usr/bin:/bin")
+    portal_env_push(mut out, "HOME", "")
+    portal_env_push(mut out, "XDG_RUNTIME_DIR", "")
+    portal_env_push(mut out, "DBUS_SESSION_BUS_ADDRESS", "")
+    portal_env_push(mut out, "WAYLAND_DISPLAY", "")
+    portal_env_push(mut out, "DISPLAY", "")
+    portal_env_push(mut out, "XDG_CURRENT_DESKTOP", "")
+    portal_env_push(mut out, "XDG_SESSION_TYPE", "")
+    portal_env_push(mut out, "LANG", "")
+    out.push("PYTHONUNBUFFERED=1")
+    out.push("PYTHONDONTWRITEBYTECODE=1")
+    out
+}
+
+pub fn portal_socket_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_DRIVE_PORTAL_SOCKET") is .Some(v) && !v.trim().is_empty() {
+        return v.trim().clone()
+    }
+    let runtime: str = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if runtime.trim().is_empty() { return "".clone() }
+    "${runtime.trim()}/blood-drive-portal.sock"
+}
+
+pub fn portal_helper_script() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_DRIVE_PORTAL_HELPER") is .Some(p) && !p.trim().is_empty() {
+        return p.trim().clone()
+    }
+    "helpers/portal_bridge.py".clone()
+}
+
+pub fn portal_input_request(view: Region, px: Action) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("cmd", "input")
+    w.key("view")
+    w.begin_object()
+    w.field_f64("x", view.x)
+    w.field_f64("y", view.y)
+    w.field_f64("width", view.width)
+    w.field_f64("height", view.height)
+    w.end_object()
+    w.key("action")
+    portal_write_action(mut w, px)
+    w.end_object()
+    w.finish()
+}
+
+fn portal_write_action(mut w: std.json.Writer, a: Action) {
+    match a {
+        .Move { x, y } => {
+            w.begin_object()
+            w.field_str("name", "move")
+            w.field_f64("x", x)
+            w.field_f64("y", y)
+            w.end_object()
+        },
+        .Click { x, y, button, count } => {
+            w.begin_object()
+            w.field_str("name", "click")
+            w.field_f64("x", x)
+            w.field_f64("y", y)
+            w.field_str("button", button.name())
+            w.field_u64("count", count)
+            w.end_object()
+        },
+        .Drag { x, y, x2, y2, button, duration_ms } => {
+            w.begin_object()
+            w.field_str("name", "drag")
+            w.field_f64("x", x)
+            w.field_f64("y", y)
+            w.field_f64("x2", x2)
+            w.field_f64("y2", y2)
+            w.field_str("button", button.name())
+            w.field_u64("duration_ms", duration_ms)
+            w.end_object()
+        },
+        .Scroll { x, y, dx, dy } => {
+            w.begin_object()
+            w.field_str("name", "scroll")
+            if x is .Some(xv) {
+                w.key("x")
+                w.f64(xv)
+            }
+            if y is .Some(yv) {
+                w.key("y")
+                w.f64(yv)
+            }
+            w.field_f64("dx", dx)
+            w.field_f64("dy", dy)
+            w.end_object()
+        },
+        .TypeText { text } => {
+            w.begin_object()
+            w.field_str("name", "type")
+            w.field_str("text", text)
+            w.end_object()
+        },
+        .Key { combo } => {
+            w.begin_object()
+            w.field_str("name", "key")
+            w.field_str("key", combo)
+            w.end_object()
+        },
+        .Wait { ms } => {
+            w.begin_object()
+            w.field_str("name", "wait")
+            w.field_u64("ms", ms)
+            w.end_object()
+        },
+        _ => {
+            w.begin_object()
+            w.field_str("name", "wait")
+            w.field_u64("ms", 0)
+            w.end_object()
+        },
+    }
+}
+
+pub fn portal_frame_request(timeout_ms: u64) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("cmd", "frame")
+    w.field_u64("timeoutMs", timeout_ms)
+    w.end_object()
+    w.finish()
+}
+
+pub fn portal_ok(v: std.json.Value) -> bool {
+    if v.get_view("ok") is .Some(x) { x.as_bool() ?? false } else { false }
+}
+
+pub fn portal_error_message(v: std.json.Value) -> str {
+    let code: str = if v.get_view("code") is .Some(c) { c.as_str() ?? "error" } else { "error" }
+    let msg: str = if v.get_view("message") is .Some(m) { m.as_str() ?? "" } else { "" }
+    if msg.is_empty() {
+        "portal helper error (${code})"
+    } else {
+        "portal ${code}: ${msg}"
+    }
+}
+
+pub fn portal_parse_response(text: str) -> std.json.Value fails { ToolError } {
+    if text.trim().is_empty() { fail tool_error("portal helper returned an empty response") }
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail tool_error("portal helper returned invalid JSON") }
+}
+
+pub fn portal_decode_frame(v: std.json.Value) -> (Vec<u8>, u64, u64) fails { ToolError } {
+    if !portal_ok(v) { fail tool_error(portal_error_message(v)) }
+    let fmt: str = if v.get_view("format") is .Some(f) { f.as_str() ?? "" } else { "" }
+    if fmt != "png" { fail tool_error("portal frame helper returned unsupported format '${fmt}'") }
+    let data_b64: str = if v.get_view("dataBase64") is .Some(d) { d.as_str() ?? "" } else { "" }
+    if data_b64.is_empty() { fail tool_error("portal frame helper returned no frame data") }
+    let png: Vec<u8> = try { std.enc.base64_decode_vec(data_b64, .Standard)? } catch { std.Malformed { .. } => fail tool_error("portal frame helper returned invalid base64") }
+    if png_dimensions(png.clone()) is .Some(info) {
+        return (png, info.width, info.height)
+    }
+    fail tool_error("portal frame helper did not return a PNG image")
+}
+
+fn portal_has_newline(b: std.bytes.Bytes) -> bool {
+    let view: [u8] = b.view_of()
+    for i in 0..view.len() {
+        if view[i] == 10u8 { return true }
+    }
+    false
+}
+
+fn portal_pick_response(text: str) -> str {
+    for line in text.lines() {
+        let t: str = line.trim()
+        if t.is_empty() { continue }
+        let is_response: bool = try {
+            let v: std.json.Value = std.json.Value.parse(t)?
+            v.get_view("ok") is .Some
+        } catch { std.json.Bad { .. } => false }
+        if is_response { return t.clone() }
+    }
+    text.trim().clone()
+}
+
+// Returns None only when the socket could not be connected (daemon absent).
+// Some("") means the peer closed or returned no usable response.
+fn portal_send_once(sock_path: str, request: str) -> Option<str> needs { std.sys.Unix, std.sys.Net } {
+    let fd: std.os.Fd = match (try std.sys.Unix.connect(sock_path)) {
+        .Ok(f) => move f,
+        .Err(_) => return .None,
+    }
+    let request_line: str = "${request}\n"
+    let sent_ok: bool = match (try std.sys.Net.send(fd, request_line)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let read_ok: bool = sent_ok
+    while sent_ok && read_ok {
+        let n: u64 = match (try std.sys.Net.recv(fd, mut buf)) {
+            .Ok(v) => v,
+            .Err(_) => {
+                read_ok = false
+                0u64
+            },
+        }
+        if !read_ok || n == 0u64 { break }
+        if portal_has_newline(buf) { break }
+        if buf.len() > 64_000_000u64 {
+            read_ok = false
+            break
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    if !sent_ok || !read_ok || buf.is_empty() { return .Some("") }
+    let text: str = try { buf.to_str()? } catch { std.Malformed { .. } => return .Some("") }
+    if text.trim().is_empty() { return .Some("") }
+    .Some(portal_pick_response(text))
+}
+
+fn portal_spawn_daemon(sock_path: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
+    let script: str = portal_helper_script()
+    if !try { std.sys.Fs.exists(script.clone())? } catch { std.sys.IoError { .. } => false } {
+        fail tool_error("portal helper not found at ${script} (set BLOOD_DRIVE_PORTAL_HELPER)")
+    }
+    let idle: str = std.sys.Env.var("BLOOD_DRIVE_PORTAL_IDLE_SECONDS") ?? "900"
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "\"$0\" \"$1\" daemon --socket \"$2\" --idle-seconds \"$3\" </dev/null >/dev/null 2>&1 &")
+    std.sys.arg(mut cmd, "python3")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, sock_path)
+    std.sys.arg(mut cmd, idle.trim().clone())
+    cmd.env = .Some(portal_env_entries())
+    std.sys.timeout(mut cmd, 5_000_000_000u64)
+    let ok: bool = try {
+        let out: std.sys.BytesOutput = std.sys.run_bytes(cmd, 4096u64)?
+        match out.status {
+            .Code { code } => code == 0,
+            _ => false,
+        }
+    } catch { std.sys.IoError { .. } => false }
+    if !ok { fail tool_error("could not start portal helper daemon") }
+}
+
+pub fn portal_call(request: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { ToolError } {
+    let sock: str = portal_socket_path()
+    if sock.is_empty() {
+        fail tool_error("portal helper needs XDG_RUNTIME_DIR (or BLOOD_DRIVE_PORTAL_SOCKET)")
+    }
+    if sock.len() > 100u64 {
+        fail tool_error("portal helper socket path is too long: ${sock}")
+    }
+    if portal_send_once(sock.clone(), request.clone()) is .Some(resp) {
+        if !resp.is_empty() { return resp }
+        fail tool_error("portal helper closed the connection without a response")
+    }
+    portal_spawn_daemon(sock.clone())?
+    let ready: bool = false
+    let ping: str = "{\"cmd\":\"ping\"}"
+    let i: u64 = 0
+    while i < 80 && !ready {
+        if portal_send_once(sock, ping) is .Some(resp) {
+            if !resp.is_empty() { ready = true }
+        }
+        if !ready { std.time.sleep(std.time.millis(50)) }
+        i += 1
+    }
+    if !ready {
+        fail tool_error("portal helper did not start (check python3-gi and BLOOD_DRIVE_PORTAL_HELPER)")
+    }
+    if portal_send_once(sock.clone(), request) is .Some(resp) {
+        if !resp.is_empty() { return resp }
+    }
+    fail tool_error("portal helper closed the connection without a response")
+}
+
+pub fn portal_input_execute(view: Region, px: Action) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { ToolError } {
+    let req: str = portal_input_request(view, px)
+    let resp: str = portal_call(req)?
+    let v: std.json.Value = portal_parse_response(resp)?
+    if !portal_ok(v) { fail tool_error(portal_error_message(v)) }
+}
+
+pub fn portal_frame_capture(timeout_ms: u64) -> CaptureResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { ToolError } {
+    let req: str = portal_frame_request(timeout_ms)
+    let resp: str = portal_call(req)?
+    let v: std.json.Value = portal_parse_response(resp)?
+    let frame: (Vec<u8>, u64, u64) = portal_decode_frame(v)?
+    CaptureResult { png: frame.0, width: frame.1, height: frame.2, backend: "portal-stream" }
+}

@@ -13,7 +13,7 @@ fn env_u64_or(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
     } else { fallback }
 }
 
-pub fn backend_capture(info: PlatformInfo, crop: Option<Region>, override: str) -> CaptureResult needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
+pub fn backend_capture(info: PlatformInfo, crop: Option<Region>, override: str) -> CaptureResult needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { ToolError } {
     let name: str = if !override.is_empty() && override != "auto" { override } else { info.capture_backend.clone() }
     if name == "fake" {
         let w: u64 = env_u64_or("BLOOD_DRIVE_FAKE_WIDTH", 1280)
@@ -29,7 +29,7 @@ pub fn backend_capture(info: PlatformInfo, crop: Option<Region>, override: str) 
     linux_capture(name, info, crop)?
 }
 
-pub fn backend_execute(info: PlatformInfo, view: Region, action: Action) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, LinuxInput } fails { ToolError } {
+pub fn backend_execute(info: PlatformInfo, view: Region, action: Action) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput } fails { ToolError } {
     let name: str = info.input_backend.clone()
     if name == "fake" { return () }
     if name == "none" || name == "unsupported" {

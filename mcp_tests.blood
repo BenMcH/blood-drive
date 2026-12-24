@@ -12,7 +12,7 @@ fn jstr(v: std.json.Value, key: str) -> str {
     if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
 }
 
-fn call_line(line: str, mut d: Driver) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, LinuxInput } {
+fn call_line(line: str, mut d: Driver) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput } {
     let response: str = handle_mcp_line(line, mut d)
     std.json.Value.parse(response) ?? .Null
 }

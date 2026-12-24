@@ -1,0 +1,83 @@
+namespace blood_drive
+
+fn portal_test_get(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null }
+}
+
+fn portal_test_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+test "portal input request encodes view and pointer action" {
+    let view: Region = Region { x: 0.0, y: 0.0, width: 1280.0, height: 720.0 }
+    let req: str = portal_input_request(view, Action.Click { x: 640.0, y: 360.0, button: .Right, count: 2 })
+    let v: std.json.Value = std.json.Value.parse(req) ?? .Null
+    assert portal_test_str(v, "cmd") == "input"
+    let vw: std.json.Value = portal_test_get(v, "view")
+    assert portal_test_str(vw, "width") == ""
+    assert vw.get_view("width") is .Some
+    let a: std.json.Value = portal_test_get(v, "action")
+    assert portal_test_str(a, "name") == "click"
+    assert portal_test_str(a, "button") == "right"
+    let count: std.json.Value = portal_test_get(a, "count")
+    assert (count.as_u64() ?? 0) == 2
+    let xv: std.json.Value = portal_test_get(a, "x")
+    assert (xv.as_f64() ?? 0.0) == 640.0
+}
+
+test "portal input request carries scroll position and typing" {
+    let view: Region = Region { x: 0.0, y: 0.0, width: 800.0, height: 600.0 }
+    let req: str = portal_input_request(view, Action.Scroll { x: .Some(100.0), y: .Some(200.0), dx: 0.0, dy: -3.0 })
+    let v: std.json.Value = std.json.Value.parse(req) ?? .Null
+    let a: std.json.Value = portal_test_get(v, "action")
+    assert portal_test_str(a, "name") == "scroll"
+    assert (portal_test_get(a, "dy").as_f64() ?? 0.0) == -3.0
+    assert (portal_test_get(a, "x").as_f64() ?? 0.0) == 100.0
+    assert (portal_test_get(a, "y").as_f64() ?? 0.0) == 200.0
+    let text_req: str = portal_input_request(view, Action.TypeText { text: "hi \"blood\"" })
+    let tv: std.json.Value = std.json.Value.parse(text_req) ?? .Null
+    assert portal_test_str(portal_test_get(tv, "action"), "text") == "hi \"blood\""
+    let key_req: str = portal_input_request(view, Action.Key { combo: "ctrl+l" })
+    let kv: std.json.Value = std.json.Value.parse(key_req) ?? .Null
+    let ka: std.json.Value = portal_test_get(kv, "action")
+    assert portal_test_str(ka, "name") == "key"
+    assert portal_test_str(ka, "key") == "ctrl+l"
+}
+
+test "portal frame response decodes PNG and reports errors" {
+    let png_b64: str = base64_png(tiny_png())
+    let json_text: str = "{\"ok\":true,\"format\":\"png\",\"width\":1,\"height\":1,\"dataBase64\":\"${png_b64}\"}"
+    let v: std.json.Value = portal_parse_response(json_text) ?? .Null
+    assert portal_ok(v)
+    let frame: (Vec<u8>, u64, u64) = portal_decode_frame(v) ?? ([], 0u64, 0u64)
+    assert frame.1 == 1u64
+    assert frame.2 == 1u64
+    assert png_dimensions(frame.0) is .Some
+    let err_text: str = "{\"ok\":false,\"code\":\"permission_denied\",\"message\":\"keyboard not granted\"}"
+    let err: std.json.Value = portal_parse_response(err_text) ?? .Null
+    assert !portal_ok(err)
+    let msg: str = portal_error_message(err)
+    assert msg.contains("permission_denied")
+    assert msg.contains("keyboard not granted")
+    let bad_fmt: std.json.Value = std.json.Value.parse("{\"ok\":true,\"format\":\"bgra\",\"dataBase64\":\"AA==\"}") ?? .Null
+    let failed: bool = try {
+        let _ = portal_decode_frame(bad_fmt)?
+        false
+    } catch { ToolError { .. } => true }
+    assert failed
+}
+
+test "portal frame request and helper env are minimal" {
+    let req: str = portal_frame_request(4000u64)
+    let v: std.json.Value = std.json.Value.parse(req) ?? .Null
+    assert portal_test_str(v, "cmd") == "frame"
+    assert (portal_test_get(v, "timeoutMs").as_u64() ?? 0u64) == 4000u64
+    provide { std.sys.Host } {
+        let entries: Vec<str> = portal_env_entries()
+        let joined: str = std.text.join(entries, "\n")
+        assert joined.contains("PYTHONUNBUFFERED=1")
+        assert !joined.contains("BLOOD_DRIVE_API_KEY")
+        assert !joined.contains("OPENAI_API_KEY")
+        assert !joined.contains("OPENCODE_API_KEY")
+    }
+}

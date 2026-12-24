@@ -74,7 +74,7 @@ if [ "$WITH_INPUT" = 1 ]; then
   sleep 0.2
   for cmd in "move 640 360" "click 640 360" "type hi" "key ctrl+a" "scroll 0 2"; do
     # shellcheck disable=SC2086
-    ${SUDO:-} env XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" XDG_CURRENT_DESKTOP=sway PATH="$PATH" "$BIN" $cmd
+    ${SUDO:-} env XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" XDG_CURRENT_DESKTOP=sway BLOOD_DRIVE_INPUT=uinput PATH="$PATH" "$BIN" $cmd
     sleep 0.15
   done
   wait $MPID || true

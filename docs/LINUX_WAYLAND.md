@@ -10,6 +10,9 @@ current host and does not copy code from the reference checkout (`/tmp/open-skyd
 the portal sequence below is summarized from its behavior and from the public xdg-desktop-portal
 interfaces.
 
+Implemented helper protocol, session lifetime, mapping details, dependencies and
+test results: see [`PORTAL_BRIDGE.md`](PORTAL_BRIDGE.md).
+
 ---
 
 ## 1. Capability matrix
@@ -871,9 +874,15 @@ Notes on the headless setup:
 - `xdg-desktop-portal-wlr` 0.7.1 has no RemoteDesktop; test its ScreenCast only (monitor selection
   via `chooser_type=none` + `output_name=HEADLESS-1`; output name from `swaymsg -t get_outputs`).
   Portal ScreenCast also requires PipeWire (start `pipewire`/`wireplumber`); `xdg-desktop-portal`
-  is D-Bus-activated on demand. Test portal client with `python3 helpers/bd-wayland-portal.py
-  --probe` and an authorize/capture session. For RemoteDesktop/GlobalShortcuts, test on a real
+  is D-Bus-activated on demand. Test the portal client with `python3 helpers/portal_bridge.py
+  probe` and an authorize/capture session (`tests/fake_portal.py` + `scripts/portal-e2e.sh`
+  exercise the RemoteDesktop protocol without a desktop; live PipeWire frames need a working
+  portal ScreenCast backend). For RemoteDesktop/GlobalShortcuts, test on a real
   GNOME 48+/KDE session or install newer xdp-wlr/xdp-hyprland in a disposable VM.
+  In this repository's Ubuntu 24.04 container with `xdg-desktop-portal-wlr` 0.7.1 and sway 1.9
+  headless, helper probe sees ScreenCast v5 with no RemoteDesktop, but `Start` fails on the
+  portal side (`unable to receive a valid format from wlr_screencopy`); the frontend exposed
+  neither Screenshot nor RemoteDesktop here. See `PORTAL_BRIDGE.md` for the exact test matrix.
 - Input without portal on Sway: use `wlrctl pointer move/click` (relative only) or a small custom
   Wayland client using `zwlr_virtual_pointer_v1.motion_absolute` with layout geometry from
   `swaymsg -t get_outputs -r`; `wtype`/`wlrctl keyboard type` for keys. Verify clicks land on the

@@ -71,18 +71,19 @@ pub fn find_tool_in(tools: Vec<str>, wants: Vec<str>) -> Option<str> {
 
 fn collect_tools() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let out: Vec<str> = []
-    for name in ["grim", "gnome-screenshot", "spectacle", "import", "ffmpeg", "wl-copy", "wl-paste", "xclip", "xdotool", "ydotool", "wtype", "dotool", "swaymsg", "hyprctl", "gdbus", "busctl", "python3", "gst-launch-1.0", "wlrctl", "kdotool", "qdbus"] {
+    for name in ["grim", "gnome-screenshot", "spectacle", "import", "ffmpeg", "wl-copy", "wl-paste", "xclip", "xdotool", "ydotool", "wtype", "dotool", "swaymsg", "hyprctl", "gdbus", "busctl", "python3", "gst-launch-1.0", "gst-inspect-1.0", "wlrctl", "kdotool", "qdbus"] {
         if find_tool(name) is .Some(_) { out.push(name.clone()) }
     }
     out
 }
 
-fn pick_capture(kind: PlatformKind, session_kind: SessionKind, tools: Vec<str>, override: str) -> str {
+fn pick_capture(kind: PlatformKind, session_kind: SessionKind, tools: Vec<str>, has_dbus: bool, override: str) -> str {
     if !override.is_empty() && override != "auto" { return override.clone() }
     if kind == .Fake { return "fake".clone() }
     if kind == .Macos { return "macos-screencapture".clone() }
     if session_kind == .Wayland {
         if has_tool(tools, "grim") { return "grim".clone() }
+        if has_tool(tools, "python3") && has_dbus && has_tool(tools, "gst-inspect-1.0") { return "portal-stream".clone() }
         if has_tool(tools, "gnome-screenshot") { return "gnome-screenshot".clone() }
         if has_tool(tools, "spectacle") { return "spectacle".clone() }
         if has_tool(tools, "python3") { return "portal-screenshot".clone() }
@@ -111,8 +112,8 @@ fn pick_input(kind: PlatformKind, session_kind: SessionKind, tools: Vec<str>, ha
     if session_kind == .Wayland {
         if has_tool(tools, "ydotool") { return "ydotool".clone() }
         if has_tool(tools, "dotool") { return "dotool".clone() }
-        if has_uinput { return "uinput".clone() }
         if has_tool(tools, "python3") && has_dbus { return "portal".clone() }
+        if has_uinput { return "uinput".clone() }
         if has_tool(tools, "xdotool") { return "xdotool".clone() }
         return "none".clone()
     }
@@ -158,10 +159,22 @@ pub fn detect_platform(capture_override: str, input_override: str, overlay_overr
     let dbus_socket: str = if xdg_runtime.is_empty() { "" } else { "${xdg_runtime}/bus" }
     let has_dbus: bool = !dbus_addr.is_empty() || (!dbus_socket.is_empty() && exists_quiet(dbus_socket))
     let has_uinput: bool = kind == .Linux && exists_quiet("/dev/uinput")
-    let capture_backend: str = pick_capture(kind, session_kind, tools, capture_override)
+    let capture_backend: str = pick_capture(kind, session_kind, tools, has_dbus, capture_override)
     let input_backend: str = pick_input(kind, session_kind, tools, has_uinput, has_dbus, input_override)
     let overlay_backend: str = pick_overlay(kind, session_kind, desktop, overlay_override)
     let notes: Vec<str> = []
+    if kind == .Linux && session_kind == .Wayland {
+        if has_dbus && has_tool(tools, "python3") {
+            notes.push("portal helper: python3 + session D-Bus available (RemoteDesktop input, ScreenCast capture)")
+        } else {
+            notes.push("portal helper unavailable: needs python3 and a session D-Bus")
+        }
+        if has_tool(tools, "gst-inspect-1.0") {
+            notes.push("portal stream: GStreamer CLI present (Python Gst bindings + pipewiresrc needed for live frames)")
+        } else {
+            notes.push("portal stream: GStreamer missing (portal capture uses Screenshot only)")
+        }
+    }
     PlatformInfo {
         kind,
         session_kind,

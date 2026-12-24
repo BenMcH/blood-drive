@@ -9,14 +9,7 @@ fn short_err(text: str) -> str {
     if t.len() > 200 { t[0..t.floor_char_boundary(200)].clone() } else { t.clone() }
 }
 
-fn run_capture_cmd(argv: Vec<str>, timeout_ns: u64, limit: u64) -> std.sys.BytesOutput needs { std.sys.Process } fails { ToolError } {
-    if argv.is_empty() { fail tool_error("empty command") }
-    let program: str = argv.get_cloned(0) ?? ""
-    let cmd: std.sys.Command = std.sys.command(program.clone())
-    for i in 1..argv.len() {
-        if argv.get_cloned(i) is .Some(a) { std.sys.arg(mut cmd, a) }
-    }
-    std.sys.timeout(mut cmd, timeout_ns)
+fn run_prepared_capture(cmd: std.sys.Command, program: str, limit: u64) -> std.sys.BytesOutput needs { std.sys.Process } fails { ToolError } {
     let out: std.sys.BytesOutput = try { std.sys.run_bytes(cmd, limit)? } catch { std.sys.IoError { .. } => fail tool_error("could not run ${program}") }
     match out.status {
         .Code { code } => if code != 0 {
@@ -33,6 +26,17 @@ fn run_capture_cmd(argv: Vec<str>, timeout_ns: u64, limit: u64) -> std.sys.Bytes
     }
     if out.truncated { fail tool_error("${program} output exceeded ${limit} bytes") }
     out
+}
+
+fn run_capture_cmd(argv: Vec<str>, timeout_ns: u64, limit: u64) -> std.sys.BytesOutput needs { std.sys.Process } fails { ToolError } {
+    if argv.is_empty() { fail tool_error("empty command") }
+    let program: str = argv.get_cloned(0) ?? ""
+    let cmd: std.sys.Command = std.sys.command(program.clone())
+    for i in 1..argv.len() {
+        if argv.get_cloned(i) is .Some(a) { std.sys.arg(mut cmd, a) }
+    }
+    std.sys.timeout(mut cmd, timeout_ns)
+    run_prepared_capture(cmd, program, limit)?
 }
 
 fn run_cmd_ok(argv: Vec<str>, timeout_ns: u64) needs { std.sys.Process } fails { ToolError } {
@@ -104,26 +108,37 @@ fn helper_path(env_name: str, fallback: str) -> str needs { std.sys.Env } {
 
 fn capture_portal(crop: Option<Region>) -> CaptureResult needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ToolError } {
     if crop is .Some(_) { fail tool_error("portal screenshot does not support region capture yet") }
-    let script: str = helper_path("BLOOD_DRIVE_PORTAL_HELPER", "helpers/portal_bridge.py")
-    if !try { std.sys.Fs.exists(script)? } catch { std.sys.IoError { .. } => false } {
+    let script: str = portal_helper_script()
+    if !try { std.sys.Fs.exists(script.clone())? } catch { std.sys.IoError { .. } => false } {
         fail tool_error("portal helper not found at ${script} (set BLOOD_DRIVE_PORTAL_HELPER)")
     }
-    let argv: Vec<str> = ["python3", script, "screenshot"]
-    let out: std.sys.BytesOutput = run_capture_cmd(argv, 60_000_000_000u64, 64_000_000u64)?
-    // Helper writes raw PNG bytes to stdout or a path in stderr? We standardize: stdout = PNG.
+    let cmd: std.sys.Command = std.sys.command("python3")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, "screenshot")
+    cmd.env = .Some(portal_env_entries())
+    std.sys.timeout(mut cmd, 60_000_000_000u64)
+    let out: std.sys.BytesOutput = run_prepared_capture(cmd, "portal helper", 64_000_000u64)?
     let png: Vec<u8> = out.stdout
     if png.len() < 24 { fail tool_error("portal screenshot helper returned no PNG") }
     let info: PngInfo = png_dimensions_or(png, 0, 0)
     CaptureResult { png, width: info.width, height: info.height, backend: "portal-screenshot" }
 }
 
-pub fn linux_capture(name: str, info: PlatformInfo, crop: Option<Region>) -> CaptureResult needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
+fn capture_portal_stream(crop: Option<Region>) -> CaptureResult needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { ToolError } {
+    if crop is .Some(_) { fail tool_error("portal stream capture does not support region capture yet") }
+    let timeout_text: str = std.sys.Env.var("BLOOD_DRIVE_PORTAL_FRAME_TIMEOUT_MS") ?? "5000"
+    let ms: u64 = std.num.parse_u64(timeout_text.trim()) ?? 5000
+    portal_frame_capture(std.num.clamp(ms, 500u64, 15000u64))?
+}
+
+pub fn linux_capture(name: str, info: PlatformInfo, crop: Option<Region>) -> CaptureResult needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { ToolError } {
     if name == "grim" { return capture_grim(crop)? }
     if name == "gnome-screenshot" { return capture_temp_tool("gnome-screenshot", ["gnome-screenshot", "-f"], crop)? }
     if name == "spectacle" { return capture_temp_tool("spectacle", ["spectacle", "-b", "-n", "-o"], crop)? }
     if name == "x11-import" { return capture_x11_import(crop)? }
     if name == "ffmpeg-x11grab" { return capture_ffmpeg(info, crop)? }
     if name == "portal-screenshot" { return capture_portal(crop)? }
+    if name == "portal-stream" { return capture_portal_stream(crop)? }
     fail tool_error("unsupported Linux capture backend: ${name}")
 }
 
@@ -321,7 +336,7 @@ fn wtype_execute(px: Action) needs { std.sys.Process, std.sys.Clock } fails { To
     }
 }
 
-pub fn linux_execute(name: str, info: PlatformInfo, view: Region, action: Action) -> () needs { std.sys.Process, std.sys.Clock, LinuxInput } fails { ToolError } {
+pub fn linux_execute(name: str, info: PlatformInfo, view: Region, action: Action) -> () needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, LinuxInput } fails { ToolError } {
     // Wait and overlay-only actions never touch input devices.
     if action is .Wait {
         match action { .Wait { ms } => std.time.sleep(std.time.millis(std.num.min(ms, 3000u64).to_i64())), _ => () }
@@ -416,9 +431,9 @@ fn ydotool_execute(view: Region, px: Action) needs { std.sys.Process, std.sys.Cl
     }
 }
 
-// xdg-desktop-portal RemoteDesktop helper (Python). Filled in helpers/portal_bridge.py.
-fn portal_execute(view: Region, px: Action) fails { ToolError } {
-    fail tool_error("portal input helper not available yet; install ydotool + a udev uinput rule, or use X11")
+// xdg-desktop-portal RemoteDesktop input through helpers/portal_bridge.py.
+fn portal_execute(view: Region, px: Action) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { ToolError } {
+    portal_input_execute(view, px)?
 }
 
 fn overlay_helper_path() -> str needs { std.sys.Env } {

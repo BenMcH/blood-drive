@@ -90,7 +90,7 @@ fn history_push(mut history: Vec<str>, line: str) {
     history.push(line.clone())
 }
 
-pub fn agent_cli(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, http.Client, LinuxInput } {
+pub fn agent_cli(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, http.Client, LinuxInput } {
     let provider_arg: str = ""
     let model_arg: str = ""
     let base_arg: str = ""

@@ -187,7 +187,7 @@ fn save_png(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { ToolError } 
     let _ = try { std.sys.Fs.write(path, bytes)? } catch { std.sys.IoError { .. } => fail tool_error("could not write ${path}") }
 }
 
-fn tool_observe(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError, BadInput } {
+fn tool_observe(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { ToolError, BadInput } {
     let save_path: str = mcp_get_str(args, "save_path") ?? ""
     if mcp_get_owned(args, "image_path") is .Some(v) {
         let path: str = v.as_str() ?? ""
@@ -228,7 +228,7 @@ fn tool_observe(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.s
     }
 }
 
-fn tool_annotate(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError, BadInput } {
+fn tool_annotate(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { ToolError, BadInput } {
     let actions_val: std.json.Value = match mcp_get_owned(args, "actions") {
         .Some(v) => v,
         .None => fail BadInput { message: "missing actions array" },
@@ -268,7 +268,7 @@ fn tool_annotate(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.
     output_text(w.finish())
 }
 
-fn tool_act(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, LinuxInput } fails { ToolError, BadInput } {
+fn tool_act(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput } fails { ToolError, BadInput } {
     let actions_val: std.json.Value = match mcp_get_owned(args, "actions") {
         .Some(v) => v,
         .None => fail BadInput { message: "missing actions array" },
@@ -350,7 +350,7 @@ fn tool_stop(args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.
     output_text(w.finish())
 }
 
-fn run_tool(name: str, args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, LinuxInput } fails { ToolError, BadInput } {
+fn run_tool(name: str, args: std.json.Value, mut d: Driver) -> ToolOutput needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput } fails { ToolError, BadInput } {
     if name == "desktop_status" {
         output_text(d.status_json())
     } else if name == "desktop_observe" {
@@ -367,7 +367,7 @@ fn run_tool(name: str, args: std.json.Value, mut d: Driver) -> ToolOutput needs 
 }
 
 /// Handle one JSON-RPC/MCP message line. Returns "" for notifications.
-pub fn handle_mcp_line(text: str, mut d: Driver) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, LinuxInput } {
+pub fn handle_mcp_line(text: str, mut d: Driver) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput } {
     let trimmed: str = text.trim().clone()
     if trimmed.is_empty() { return "" }
     let parsed: std.json.Value = try { std.json.Value.parse(trimmed)? } catch { std.json.Bad { .. } => return error_json("null", -32700, "Parse error") }

@@ -33,12 +33,13 @@ Verified on this repository's Ubuntu 24.04 test host:
 | BYO-token config (`.env`, env, presets, redaction) | works; 4 config tests |
 | Linux capture via `grim` (wlroots/Sway/Hyprland) | verified in headless Sway |
 | Linux capture via ImageMagick `import` (X11) | implemented |
-| Linux capture via portal Screenshot helper | implemented (needs a live portal desktop to verify) |
+| Linux capture via portal Screenshot helper | implemented; exercised against the fake portal harness (this container's xdp-wlr frontend did not expose Screenshot) |
 | Linux input via native `/dev/uinput` | events verified at kernel level; needs root on this host (`/dev/uinput` is root-only) or `scripts/install-uinput-udev.sh` |
 | Linux input via `xdotool` (X11/XWayland) | implemented |
 | Linux input via `wtype` (wlroots typing/keys only) | implemented |
 | Linux input via `ydotool` 0.1.8 | implemented (needs `ydotoold`) |
-| xdg-desktop-portal **RemoteDesktop** input + PipeWire live stream | **not yet** (see Roadmap) |
+| Linux input via xdg-desktop-portal **RemoteDesktop** helper | implemented; verified against a fake D-Bus portal + persistent CLI session; live GNOME/KDE still unverified |
+| Linux portal **ScreenCast + PipeWire** live frames | implemented (`portal-stream`); GStreamer elements detected + frame path unit-tested; real PipeWire stream not verified end-to-end here |
 | Click-through overlay annotations (Wayland layer-shell) | verified in headless Sway (pixel diff + screenshot) |
 | GNOME native Wayland overlay | not supported (GNOME lacks layer-shell) |
 | macOS capture via `screencapture` CLI | implemented; pure command tests on Linux; not run on macOS hardware |
@@ -57,6 +58,8 @@ Read the research and design notes in [`docs/`](docs/):
   formats, env precedence, secret rules, action JSON protocol.
 - [`docs/LINUX_WAYLAND.md`](docs/LINUX_WAYLAND.md) — portal, PipeWire, uinput,
   wlroots, layer-shell and headless test details.
+- [`docs/PORTAL_BRIDGE.md`](docs/PORTAL_BRIDGE.md) — portal helper protocol,
+  permission flow, session lifetime, dependencies and verification notes.
 - [`docs/MACOS.md`](docs/MACOS.md) — macOS permissions, native helper build,
   capture/input/overlay/AX mapping, supported features and honest verification
   status (unverified on macOS hardware).
@@ -100,6 +103,13 @@ pointer/keyboard without sudo; review the script first):
 sudo scripts/install-uinput-udev.sh
 ```
 
+Portal input and live frames use `helpers/portal_bridge.py` (started on demand
+by Blood with a minimal environment; one session is shared across CLI
+invocations through a `0600` Unix socket in `$XDG_RUNTIME_DIR`). It needs
+`python3-gi`, a running portal backend (RemoteDesktop for input; PipeWire +
+GStreamer `pipewiresrc`/`pngenc` for live frames) and DBus. See
+[`docs/PORTAL_BRIDGE.md`](docs/PORTAL_BRIDGE.md).
+
 ## Quickstart
 
 ```sh
@@ -124,15 +134,18 @@ sudo scripts/install-uinput-udev.sh
 ./blood-drive mcp --allow-live   # permits live client-requested input/overlay
 ```
 
-On Wayland, capture uses `grim` on wlroots compositors or the portal helper
-otherwise; input uses `/dev/uinput` (root or udev rule), `ydotool` or `wtype`.
-On X11, capture uses ImageMagick `import` and input uses `xdotool`. Override
-the ladder with `BLOOD_DRIVE_CAPTURE`, `BLOOD_DRIVE_INPUT` or
-`BLOOD_DRIVE_OVERLAY` (for example `grim`, `portal-screenshot`, `x11-import`,
-`uinput`, `xdotool`, `wtype`, `ydotool`, `layer-shell`, `macos-screencapture`,
-`macos-cgevent`, `macos-overlay`). On macOS, capture uses `/usr/sbin/screencapture`
-and input/overlay/AX use the native helpers under `helpers/macos/` (set
-`BLOOD_DRIVE_MACOS_HELPER` / `BLOOD_DRIVE_MACOS_OVERLAY_HELPER` if needed).
+On Wayland, capture uses `grim` on wlroots compositors, otherwise the portal
+stream helper when GStreamer is present or the portal Screenshot helper; input
+prefers `ydotool`/`dotool`, then the portal RemoteDesktop helper, then
+`/dev/uinput`, `wtype` or `xdotool`. On X11, capture uses ImageMagick `import`
+and input uses `xdotool`. Override the ladder with `BLOOD_DRIVE_CAPTURE`,
+`BLOOD_DRIVE_INPUT` or `BLOOD_DRIVE_OVERLAY` (for example `grim`,
+`portal-stream`, `portal-screenshot`, `x11-import`, `portal`, `uinput`,
+`xdotool`, `wtype`, `ydotool`, `layer-shell`). On macOS, capture uses
+`/usr/sbin/screencapture` and input/overlay/AX use the native helpers under
+`helpers/macos/` (set `BLOOD_DRIVE_MACOS_HELPER` /
+`BLOOD_DRIVE_MACOS_OVERLAY_HELPER` if needed; examples include
+`macos-screencapture`, `macos-cgevent`, `macos-overlay`).
 
 ## Agent mode (bring your own tokens)
 
@@ -251,6 +264,7 @@ platform.blood    environment probing and backend ladder
 driver.blood      capture/execute/annotate state, view tracking, status JSON
 backend.blood     backend dispatch + fake backend
 linux.blood       Linux capture/input/overlay backends
+portal.blood      portal helper client (JSON-lines over Unix socket, minimal env)
 linux_uinput.blood native /dev/uinput virtual absolute pointer + keyboard (FFI)
 macos.blood       macOS screencapture capture, CGEvent/overlay/AX helper dispatch
 provider.blood    OpenAI Responses/Chat/Anthropic HTTP clients + prompts
@@ -258,12 +272,13 @@ agent.blood       capture -> model -> approve -> execute loop
 mcp.blood         MCP schemas, tools and JSON-RPC dispatch
 transport.blood   stdio line/framing loop
 helpers/bd-overlay.c   C Wayland layer-shell + cairo click-through overlay
-helpers/portal_bridge.py  portal Screenshot helper (python3-gi)
+helpers/portal_bridge.py  portal Screenshot/RemoteDesktop/PipeWire JSON helper (python3-gi)
 helpers/build-overlay.sh  builds helpers/bd-overlay
 helpers/macos/bd-macos-input.m    C CoreGraphics input + AX tree helper
 helpers/macos/bd-macos-overlay.m  ObjC AppKit click-through overlay helper
 helpers/macos/build-helper.sh     builds both macOS helpers on macOS
-scripts/          probes, mock provider, end-to-end scripts, udev helper
+scripts/          probes, mock provider, portal/agent/wayland end-to-end scripts, udev helper
+tests/            fake D-Bus portal + Python helper unit/integration tests
 ```
 
 Model-facing actions use normalized coordinates (`0..1000`); MCP and CLI
@@ -275,7 +290,7 @@ actions are scoped to that region; never expanded.
 
 ```sh
 BLOOD_CPU=generic blood check
-BLOOD_CPU=generic blood test        # 31 tests: types, config, MCP, provider, macOS pure helpers
+BLOOD_CPU=generic blood test        # 35 tests: types, config, MCP, provider, portal, macOS pure helpers
 BLOOD_CPU=generic blood lint
 
 # Agent loop against a deterministic mock provider (fake desktop, no input)
@@ -288,28 +303,29 @@ sh scripts/wayland-e2e.sh --with-input
 
 # Read-only environment/portal probe
 sh scripts/wayland-probe.sh
+
+# Portal helper unit tests + fake D-Bus portal + Blood CLI integration
+python3 tests/test_portal_bridge.py
+dbus-run-session -- python3 tests/test_portal_fake.py
+sh scripts/portal-e2e.sh            # needs built ./blood-drive
 ```
 
 ## Roadmap / missing pieces
 
-1. **Portal RemoteDesktop + PipeWire** live session helper: unprivileged input
-   on GNOME/KDE and continuous frame stream (reference implementation notes in
-   `docs/LINUX_WAYLAND.md`). The portal Screenshot helper already gives capture
-   on portal desktops.
-2. **macOS backend**: implemented for `screencapture` CLI capture, CGEvent input,
-   click-through AppKit overlay and a bounded Accessibility tree dump helper —
-   covered by pure tests on Linux but **unverified on real macOS hardware**;
-   ScreenCaptureKit capture/streaming, multi-display union and AX streaming
-   remain future work.
-3. **Windows backend**: Windows Graphics Capture, SendInput, UIA.
-4. **Live/Realtime mode**: stream frames (paced by screen change) and audio to
+1. **Live verification and hardening for the two new backends**: validate real
+   GNOME/KDE RemoteDesktop dialogs and a real PipeWire stream end-to-end, add
+   emergency-stop gating and optional restore-token persistence; validate the
+   macOS helpers on real macOS hardware (ScreenCaptureKit capture/streaming,
+   multi-display union and AX streaming remain future work).
+2. **Windows backend**: Windows Graphics Capture, SendInput, UIA.
+3. **Live/Realtime mode**: stream frames (paced by screen change) and audio to
    OpenAI Realtime / Gemini Live with tool-call approval, as described in
    `docs/PROVIDERS.md` §4.
-5. **Verification / locate tools**: model-graded `desktop_verify` and
+4. **Verification / locate tools**: model-graded `desktop_verify` and
    `desktop_locate` plus OCR labels.
-6. **Persistent overlay daemon** so annotations accumulate and clear
+5. **Persistent overlay daemon** so annotations accumulate and clear
    immediately, and global emergency-stop hotkeys per compositor.
-7. **Safety polish**: region-scoped OCR secrets filter, per-action undo where
+6. **Safety polish**: region-scoped OCR secrets filter, per-action undo where
    available, optional redaction of screenshots before upload.
 
 ## Security notes
@@ -324,3 +340,7 @@ sh scripts/wayland-probe.sh
   no keyboard interactivity.
 - On Wayland, global emergency-stop hotkeys are not available to ordinary
   clients; stop the agent process (Ctrl+C) or use the MCP `desktop_stop` tool.
+- The portal helper runs with a minimal explicit environment (provider keys
+  are not passed) and its daemon socket is mode `0600`. Portal permissions are
+  session-scoped; revoking or closing the portal dialog immediately revokes
+  input and releases held buttons/keys.

@@ -45,7 +45,7 @@ pub fn driver_new(allow_live: bool, guide_only: bool, dry_run: bool, screen_regi
     }
 }
 
-pub fn Driver.observe(mut d: Driver) -> Observation needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
+pub fn Driver.observe(mut d: Driver) -> Observation needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { ToolError } {
     let cap: CaptureResult = backend_capture(d.info, d.screen_region, d.capture_override)?
     let view: Region = if d.screen_region is .Some(r) {
         r
@@ -63,19 +63,19 @@ pub fn Driver.observe(mut d: Driver) -> Observation needs { std.sys.Process, std
     }
 }
 
-pub fn Driver.ensure_view(mut d: Driver) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
+pub fn Driver.ensure_view(mut d: Driver) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { ToolError } {
     if !d.has_view {
         let _obs: Observation = d.observe()?
     }
     ()
 }
 
-pub fn Driver.apply(mut d: Driver, action: Action) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, LinuxInput } fails { ToolError } {
+pub fn Driver.apply(mut d: Driver, action: Action) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput } fails { ToolError } {
     d.ensure_view()?
     backend_execute(d.info, d.view, action)?
 }
 
-pub fn Driver.annotate(mut d: Driver, shapes: Vec<Action>) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ToolError } {
+pub fn Driver.annotate(mut d: Driver, shapes: Vec<Action>) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { ToolError } {
     d.ensure_view()?
     backend_annotate(d.info, d.view, shapes)?
 }
@@ -114,6 +114,11 @@ pub fn Driver.status_json(d: Driver) -> str {
     w.field_bool("dry_run_default", d.dry_run)
     w.field_bool("has_view", d.has_view)
     w.field_str("provider", d.provider_line)
+    w.field_array("notes") { mut w =>
+        for i in 0..d.info.notes.len() {
+            if d.info.notes.get_cloned(i) is .Some(t) { w.str(t) }
+        }
+    }
     if d.has_view {
         w.key("view")
         write_view(mut w, d.view)

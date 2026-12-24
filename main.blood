@@ -65,11 +65,14 @@ fn cmd_doctor(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs,
         outln("tools: ${d.info.tools_text()}")
         outln("provider: ${d.provider_line}")
         outln("live-allowed: ${d.allow_live}  guide-only: ${d.guide_only}")
+        for i in 0..d.info.notes.len() {
+            if d.info.notes.get_cloned(i) is .Some(n) { outln("note: ${n}") }
+        }
     }
     0
 }
 
-fn cmd_observe(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+fn cmd_observe(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } {
     let out_path: str = ""
     let i: u64 = start
     while i < args.len() {
@@ -102,7 +105,7 @@ fn cmd_observe(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs
     0
 }
 
-fn run_cli_action(mut d: Driver, pixel_action: Action) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, LinuxInput } {
+fn run_cli_action(mut d: Driver, pixel_action: Action) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput } {
     if d.guide_only && is_input_action(pixel_action) {
         errln("guide-only mode rejects input actions")
         return 1
@@ -129,11 +132,11 @@ fn need_num(args: Vec<str>, i: u64, label: str) -> Option<f64> {
     if args.get_cloned(i) is .Some(s) { parse_num(s) } else { .None }
 }
 
-fn cmd_direct(mut d: Driver, action: Action) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, LinuxInput } {
+fn cmd_direct(mut d: Driver, action: Action) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput } {
     run_cli_action(mut d, action)
 }
 
-fn cmd_act_json(args: Vec<str>, start: u64, annotations_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, LinuxInput } {
+fn cmd_act_json(args: Vec<str>, start: u64, annotations_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput } {
     let json_text: str = ""
     let live: bool = false
     let i: u64 = start
@@ -224,7 +227,7 @@ fn cmd_ax(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std
     0
 }
 
-fn cmd_mcp(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, LinuxInput } {
+fn cmd_mcp(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput } {
     let allow_live: bool = env_flag("BLOOD_DRIVE_MCP_ALLOW_LIVE")
     let i: u64 = start
     while i < args.len() {
@@ -236,7 +239,7 @@ fn cmd_mcp(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, st
     run_stdio_mcp(mut d)
 }
 
-fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, http.Client, LinuxInput } {
+fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, http.Client, LinuxInput } {
     let args: Vec<str> = std.os.args()
     if args.len() < 1 {
         out(usage_text())

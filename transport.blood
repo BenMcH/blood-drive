@@ -2,7 +2,7 @@ namespace blood_drive
 
 /// Stdio loop for `blood-drive mcp`: newline-delimited JSON-RPC, with
 /// Content-Length framing accepted when a client sends it (we reply in kind).
-pub fn run_stdio_mcp(mut d: Driver) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, LinuxInput } {
+pub fn run_stdio_mcp(mut d: Driver) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, LinuxInput } {
     let reader: std.io.StdinLineReader = std.io.StdinLineReader.new(std.io.Options.default())
     let out: std.io.StdoutWriter = std.io.StdoutWriter.with_capacity(65_536u64)
     let framing_content_length: bool = false

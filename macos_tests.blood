@@ -1,8 +1,8 @@
 namespace blood_drive
 
 test "macos backend selection" {
-    assert pick_capture(.Macos, .Macos, [], "") == "macos-screencapture"
-    assert pick_capture(.Macos, .Macos, [], "custom") == "custom"
+    assert pick_capture(.Macos, .Macos, [], false, "") == "macos-screencapture"
+    assert pick_capture(.Macos, .Macos, [], false, "custom") == "custom"
     assert pick_input(.Macos, .Macos, [], false, false, "") == "macos-cgevent"
     assert pick_input(.Macos, .Macos, [], false, false, "override") == "override"
     assert pick_overlay(.Macos, .Macos, "", "") == "macos-overlay"
