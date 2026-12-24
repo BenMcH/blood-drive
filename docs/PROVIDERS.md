@@ -113,10 +113,16 @@ OpenCode, local vLLM/llama.cpp, etc.). `BLOOD_DRIVE_PROTOCOL=chat`.
 - Loopback/private-network compatible servers may omit the API key; public
   hosts must require one. Never send an OpenAI key to a non-OpenAI base URL.
 
-## 4. OpenAI Realtime (`wss://api.openai.com/v1/realtime`, later milestone)
+## 4. OpenAI Realtime (`wss://api.openai.com/v1/realtime`, implemented text-first in `live.blood`/`realtime.blood`)
 
-Unverified without a valid key; based on public OpenAI Realtime protocol and
-open-skydive's implementation (`desktop/openai-realtime.mjs`).
+Implemented in `realtime.blood`/`live.blood` and verified end-to-end against a
+local mock WebSocket server (`scripts/live-e2e.sh`); the official OpenAI endpoint
+is still untested without a valid key. Based on public OpenAI Realtime protocol
+and open-skydive's implementation (`desktop/openai-realtime.mjs`). See
+`docs/LIVE.md` for CLI/env/security/audio details. Supported env overrides:
+`OPENAI_REALTIME_MODEL` (default `gpt-realtime`), `OPENAI_REALTIME_VOICE`
+(default `alloy`), endpoint override `BLOOD_DRIVE_LIVE_URL` with separate
+`BLOOD_DRIVE_LIVE_API_KEY` for loopback/custom URLs (never reuses `OPENAI_API_KEY`).
 
 - Connect WebSocket to `wss://api.openai.com/v1/realtime?model=gpt-realtime`
   with header `Authorization: Bearer <OPENAI_API_KEY>`. Official OpenAI key
@@ -303,7 +309,8 @@ Canonical names:
 | `BLOOD_DRIVE_TIMEOUT_MS` | Request timeout (default 45000) |
 | `BLOOD_DRIVE_DRY_RUN` | `1` default: validate/plan without OS input |
 | `BLOOD_DRIVE_COORD_SPACE` | `norm1000` (default) or `px` for raw tool callers |
-| `BLOOD_DRIVE_LIVE_MODEL`, `BLOOD_DRIVE_LIVE_VOICE` | Future Realtime milestone |
+| `OPENAI_REALTIME_MODEL`, `OPENAI_REALTIME_VOICE` | Realtime live model (default `gpt-realtime`) and voice (default `alloy`); legacy aliases `BLOOD_DRIVE_LIVE_MODEL`/`BLOOD_DRIVE_LIVE_VOICE` |
+| `BLOOD_DRIVE_LIVE_URL`, `BLOOD_DRIVE_LIVE_API_KEY`, `BLOOD_DRIVE_LIVE_ALLOW_CUSTOM` | Live endpoint override, separate key for overrides, opt-in for non-loopback custom `wss://` |
 | `OPENAI_API_KEY`, `OPENAI_BASE_URL` | `openai` fallback |
 | `OPENCODE_API_KEY` | `opencode` / `opencode-go` fallback |
 | `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` | respective fallbacks |

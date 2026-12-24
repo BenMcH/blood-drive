@@ -1,0 +1,318 @@
+namespace blood_drive
+
+fn lt_get(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null }
+}
+
+fn lt_idx(v: std.json.Value, i: u64) -> std.json.Value {
+    if v.at_view(i) is .Some(x) { x.to_owned() } else { .Null }
+}
+
+fn lt_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+fn lt_u64(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_u64() is .Some(n) { return n }
+        if x.as_i64() is .Some(i) { return i.to_u64() }
+    }
+    0
+}
+
+test "realtime event parser handles text, audio, tool, error and unknown events" {
+    let session: RealtimeEvent = parse_realtime_event(r#"{"type":"session.updated"}"#) ?? RealtimeEvent {
+        kind: "".clone(), response_id: "".clone(), call_id: "".clone(), item_id: "".clone(),
+        item_type: "".clone(), name: "".clone(), arguments: "".clone(), delta: "".clone(),
+        text: "".clone(), transcript: "".clone(), error_code: "".clone(),
+        error_message: "".clone(), status: "".clone(), is_error: false,
+    }
+    assert session.kind == "session.updated"
+    let audio: RealtimeEvent = parse_realtime_event(r#"{"type":"response.output_audio.delta","delta":"QUJD","response_id":"r1"}"#) ?? session.clone()
+    assert audio.kind == "response.output_audio.delta"
+    assert audio.delta == "QUJD"
+    assert audio.response_id == "r1"
+    let alias: RealtimeEvent = parse_realtime_event(r#"{"type":"response.audio.delta","delta":"WFla"}"#) ?? session.clone()
+    assert alias.kind == "response.audio.delta"
+    assert alias.delta == "WFla"
+    let transcript: RealtimeEvent = parse_realtime_event(r#"{"type":"response.output_audio_transcript.done","transcript":"hello"}"#) ?? session.clone()
+    assert transcript.transcript == "hello"
+    let text_done: RealtimeEvent = parse_realtime_event(r#"{"type":"response.output_text.done","text":"all done"}"#) ?? session.clone()
+    assert text_done.text == "all done"
+    let args: RealtimeEvent = parse_realtime_event(r#"{"type":"response.function_call_arguments.done","call_id":"c1","name":"propose_desktop_actions","arguments":"{\"frameId\":\"12345678\"}"}"#) ?? session.clone()
+    assert args.call_id == "c1"
+    assert args.name == "propose_desktop_actions"
+    assert args.arguments.contains("12345678")
+    let item: RealtimeEvent = parse_realtime_event(r#"{"type":"response.output_item.done","item":{"type":"function_call","call_id":"c2","name":"propose_desktop_actions","arguments":"{}"}}"#) ?? session.clone()
+    assert item.item_type == "function_call"
+    assert item.call_id == "c2"
+    assert item.name == "propose_desktop_actions"
+    let err: RealtimeEvent = parse_realtime_event(r#"{"type":"error","error":{"code":"invalid_api_key","message":"bad key"}}"#) ?? session.clone()
+    assert err.is_error
+    assert err.error_code == "invalid_api_key"
+    assert err.error_message == "bad key"
+    let unknown: RealtimeEvent = parse_realtime_event(r#"{"type":"some.future.event","delta":"x"}"#) ?? session.clone()
+    assert unknown.kind == "some.future.event"
+    assert parse_realtime_event("not json") is .None
+    assert parse_realtime_event(r#"{"no_type":true}"#) is .None
+}
+
+test "session.update payloads are text-first and audio-capable" {
+    let text_json: str = build_session_update(false, "alloy")
+    let text_v: std.json.Value = std.json.Value.parse(text_json) ?? .Null
+    assert lt_str(text_v, "type") == "session.update"
+    let session: std.json.Value = lt_get(text_v, "session")
+    assert lt_str(session, "type") == "realtime"
+    assert lt_str(session, "instructions").contains("frameId")
+    assert lt_str(session, "instructions").contains("footer")
+    assert lt_str(session, "tool_choice") == "auto"
+    let mods: std.json.Value = lt_get(session, "output_modalities")
+    assert mods.len() == 1
+    assert lt_idx(mods, 0).as_str() is .Some(s) && s == "text"
+    assert session.get_view("audio") is .None
+    let tools: std.json.Value = lt_get(session, "tools")
+    assert tools.len() == 1
+    let tool: std.json.Value = lt_idx(tools, 0)
+    assert lt_str(tool, "type") == "function"
+    assert lt_str(tool, "name") == "propose_desktop_actions"
+    let params: std.json.Value = lt_get(tool, "parameters")
+    let required: std.json.Value = lt_get(params, "required")
+    assert required.len() == 3
+    assert lt_idx(required, 0).as_str() is .Some(s0) && s0 == "goal"
+    assert lt_idx(required, 1).as_str() is .Some(s1) && s1 == "frameId"
+    assert lt_idx(required, 2).as_str() is .Some(s2) && s2 == "actions"
+    let props: std.json.Value = lt_get(params, "properties")
+    let actions: std.json.Value = lt_get(props, "actions")
+    let items: std.json.Value = lt_get(actions, "items")
+    let action_props: std.json.Value = lt_get(items, "properties")
+    let x_prop: std.json.Value = lt_get(action_props, "x")
+    assert lt_str(x_prop, "description").contains("0..1000")
+
+    let audio_json: str = build_session_update(true, "verse")
+    let audio_v: std.json.Value = std.json.Value.parse(audio_json) ?? .Null
+    let asession: std.json.Value = lt_get(audio_v, "session")
+    let amods: std.json.Value = lt_get(asession, "output_modalities")
+    assert lt_idx(amods, 0).as_str() is .Some(am) && am == "audio"
+    let audio: std.json.Value = lt_get(asession, "audio")
+    let ainput: std.json.Value = lt_get(audio, "input")
+    let afmt: std.json.Value = lt_get(ainput, "format")
+    assert lt_str(afmt, "type") == "audio/pcm"
+    assert lt_u64(afmt, "rate") == 24000
+    let vad: std.json.Value = lt_get(ainput, "turn_detection")
+    assert lt_str(vad, "type") == "server_vad"
+    let aoutput: std.json.Value = lt_get(audio, "output")
+    assert lt_str(aoutput, "voice") == "verse"
+}
+
+test "conversation item builders attach the tagged frame and tool output" {
+    let ctx: str = frame_context_text("12345678", 3, 640, 400, 360, 1.1111)
+    assert ctx.contains("frameId=12345678")
+    assert ctx.contains("scaleY=1.1111")
+    let item: str = build_user_prompt_item("click ok", ctx.clone(), "data:image/png;base64,AAAA")
+    let v: std.json.Value = std.json.Value.parse(item) ?? .Null
+    assert lt_str(v, "type") == "conversation.item.create"
+    let msg: std.json.Value = lt_get(v, "item")
+    assert lt_str(msg, "role") == "user"
+    let content: std.json.Value = lt_get(msg, "content")
+    assert content.len() == 2
+    let text_part: std.json.Value = lt_idx(content, 0)
+    assert lt_str(text_part, "type") == "input_text"
+    assert lt_str(text_part, "text").contains("click ok")
+    assert lt_str(text_part, "text").contains("12345678")
+    let img_part: std.json.Value = lt_idx(content, 1)
+    assert lt_str(img_part, "type") == "input_image"
+    assert lt_str(img_part, "image_url") == "data:image/png;base64,AAAA"
+    let frame_item: str = build_frame_message_item(ctx, "data:image/png;base64,BBBB")
+    assert frame_item.contains("conversation.item.create")
+    let out_item: str = build_function_call_output_item("call_9", "{\"status\":\"executed\"}")
+    let ov: std.json.Value = std.json.Value.parse(out_item) ?? .Null
+    let oi: std.json.Value = lt_get(ov, "item")
+    assert lt_str(oi, "type") == "function_call_output"
+    assert lt_str(oi, "call_id") == "call_9"
+    assert lt_str(oi, "output").contains("executed")
+    let audio_append: str = build_audio_append("QUJD")
+    let av: std.json.Value = std.json.Value.parse(audio_append) ?? .Null
+    assert lt_str(av, "type") == "input_audio_buffer.append"
+    assert lt_str(av, "audio") == "QUJD"
+}
+
+test "propose arguments validation and plan checks" {
+    let p: ToolProposal = try {
+        parse_propose_arguments(r#"{"goal":"click","frameId":"12345678","actions":[{"name":"click","x":500,"y":500}]}"#)?
+    } catch {
+        BadInput { .. } => ToolProposal { goal: "".clone(), frame_id: "".clone(), actions: [] },
+    }
+    assert p.goal == "click"
+    assert p.frame_id == "12345678"
+    assert p.actions.len() == 1
+    assert validate_plan(p.actions.clone(), 8) is .None
+    let missing_frame: bool = try {
+        let _ = parse_propose_arguments(r#"{"goal":"x","actions":[{"name":"click","x":1,"y":2}]}"#)?
+        false
+    } catch { BadInput { .. } => true }
+    assert missing_frame
+    let bad_action: bool = try {
+        let _ = parse_propose_arguments(r#"{"frameId":"12345678","actions":[{"name":"fly"}]}"#)?
+        false
+    } catch { BadInput { .. } => true }
+    assert bad_action
+    let empty_actions: bool = try {
+        let _ = parse_propose_arguments(r#"{"frameId":"12345678","actions":[]}"#)?
+        false
+    } catch { BadInput { .. } => true }
+    assert empty_actions
+    let many: Vec<Action> = []
+    for i in 0..9 { many.push(Action.Wait { ms: 1 }) }
+    assert validate_plan(many, 8) is .Some
+    let done_not_last: Vec<Action> = [
+        Action.Done { text: "x".clone() },
+        Action.Wait { ms: 1 },
+    ]
+    assert validate_plan(done_not_last, 8) is .Some
+    let ask_mixed: Vec<Action> = [
+        Action.Ask { text: "q".clone() },
+        Action.Wait { ms: 1 },
+    ]
+    assert validate_plan(ask_mixed, 8) is .Some
+}
+
+test "tagged-frame y coordinates map to screen space and reject footer targets" {
+    let actions: Vec<Action> = [
+        Action.Click { x: 500.0, y: 100.0, button: .Left, count: 1 },
+        Action.Draw { points: [(100.0, 100.0), (200.0, 200.0)], color: "blue".clone() },
+        Action.Scroll { x: .Some(500.0), y: .Some(100.0), dx: 0.0, dy: 2.0 },
+    ]
+    let mapped: Vec<Action> = try {
+        map_live_actions(actions, 1.1)?
+    } catch {
+        BadInput { .. } => [],
+    }
+    assert mapped.len() == 3
+    match (mapped.get_cloned(0) ?? Action.Wait { ms: 0 }) {
+        .Click { y, .. } => assert y == 110.0,
+        _ => assert false,
+    }
+    match (mapped.get_cloned(1) ?? Action.Wait { ms: 0 }) {
+        .Draw { points, .. } => {
+            assert points.len() == 2
+            assert points[1].1 == 220.0
+        },
+        _ => assert false,
+    }
+    let footer: bool = try {
+        let _ = map_live_actions([Action.Click { x: 500.0, y: 950.0, button: .Left, count: 1 }], 1.1)?
+        false
+    } catch { BadInput { .. } => true }
+    assert footer
+}
+
+test "frame id validation distinguishes current, stale and unknown ids" {
+    let s: FrameStream = FrameStream.new()
+    s.remember_frame("11111111")
+    s.remember_frame("22222222")
+    s.remember_frame("33333333")
+    assert s.check_frame_id("33333333") is .Current
+    assert s.check_frame_id("11111111") is .Stale
+    assert s.check_frame_id("22222222") is .Stale
+    assert s.check_frame_id("99999999") is .Unknown
+    assert s.check_frame_id("") is .Unknown
+}
+
+test "random frame ids are eight digits" {
+    provide { std.sys.Host } {
+        let id: str = random_frame_id() ?? ""
+        assert id.len() == 8
+        let first: u8 = id.byte(0)
+        assert first >= 49u8 && first <= 57u8
+        let parsed: u64 = match parse_u64_strict(id.clone()) {
+            .Some(v) => v,
+            .None => 0,
+        }
+        assert parsed >= 10_000_000u64 && parsed <= 99_999_999u64
+    }
+}
+
+test "frame helper tags and reports geometry" {
+    provide { std.sys.Host } {
+        let tagged: TaggedFrameResult = tag_frame_png(tiny_png(), "12345678".clone(), 1280) ?? TaggedFrameResult {
+            png: [], width: 0, height: 0, content_height: 0, footer_height: 0, scale_y: 1.0,
+        }
+        assert tagged.width == 1
+        assert tagged.content_height == 1
+        assert tagged.footer_height == 9
+        assert tagged.height == 10
+        assert png_dimensions(tagged.png.clone()) is .Some
+    }
+}
+
+test "tool outcome json reports status, count and errors" {
+    let o: ToolOutcome = tool_outcome("rejected", "stale_frame", false, false, "12345678")
+    o.error = "stale".clone()
+    o.unexecuted_actions.push("click(1,2 left)".clone())
+    let v: std.json.Value = std.json.Value.parse(o.to_json()) ?? .Null
+    assert lt_str(v, "status") == "rejected"
+    assert lt_str(v, "reason") == "stale_frame"
+    assert lt_str(v, "frameId") == "12345678"
+    assert lt_str(v, "error") == "stale"
+    assert lt_u64(v, "count") == 0
+    assert lt_get(v, "executed").as_bool() is .Some(false)
+}
+
+test "live tool flow validates frames, approval, dry-run and guide-only" {
+    provide { std.sys.Host } {
+        provide { LinuxInput } {
+            let args: str = r#"{"goal":"click","frameId":"12345678","actions":[{"name":"click","x":500,"y":500}]}"#
+            let d1: Driver = driver_new_fake(true, false, false, .None)
+            let ok: ToolDecision = live_process_tool_call("c1".clone(), LIVE_TOOL_NAME.clone(), args.clone(), .Current, 1.0, true, mut d1, false, false, .Auto, 8, false)
+            assert ok.send_output
+            assert ok.outcome.status == "executed"
+            assert ok.outcome.executed
+            assert ok.outcome.count == 1
+            assert ok.outcome.frame_id == "12345678"
+
+            let d2: Driver = driver_new_fake(true, false, false, .None)
+            let stale: ToolDecision = live_process_tool_call("c2".clone(), LIVE_TOOL_NAME.clone(), args.clone(), .Stale, 1.0, true, mut d2, false, false, .Auto, 8, false)
+            assert stale.outcome.status == "rejected"
+            assert stale.outcome.reason == "stale_frame"
+            assert !stale.outcome.executed
+
+            let d3: Driver = driver_new_fake(false, false, true, .None)
+            let dry: ToolDecision = live_process_tool_call("c3".clone(), LIVE_TOOL_NAME.clone(), args.clone(), .Current, 1.0, true, mut d3, true, false, .Auto, 8, false)
+            assert dry.outcome.status == "dry-run"
+            assert !dry.outcome.executed
+
+            let d4: Driver = driver_new_fake(false, true, false, .None)
+            let guide: ToolDecision = live_process_tool_call("c4".clone(), LIVE_TOOL_NAME.clone(), args.clone(), .Current, 1.0, true, mut d4, false, true, .Smart, 8, false)
+            assert guide.outcome.status == "rejected"
+            assert guide.outcome.reason == "guide_only"
+
+            let d5: Driver = driver_new_fake(true, false, false, .None)
+            let pending: ToolDecision = live_process_tool_call("c5".clone(), LIVE_TOOL_NAME.clone(), args.clone(), .Current, 1.0, true, mut d5, false, false, .Smart, 8, false)
+            assert !pending.send_output
+            assert pending.pending is .Some
+
+            let d6: Driver = driver_new_fake(true, false, false, .None)
+            let foot_args: str = r#"{"goal":"click","frameId":"12345678","actions":[{"name":"click","x":500,"y":900}]}"#
+            let foot: ToolDecision = live_process_tool_call("c6".clone(), LIVE_TOOL_NAME.clone(), foot_args, .Current, 1.5, true, mut d6, false, false, .Auto, 8, false)
+            assert foot.outcome.status == "rejected"
+            assert foot.outcome.reason == "invalid_actions"
+
+            let d7: Driver = driver_new_fake(true, false, false, .None)
+            let unknown: ToolDecision = live_process_tool_call("c7".clone(), "other_tool".clone(), args.clone(), .Current, 1.0, true, mut d7, false, false, .Auto, 8, false)
+            assert unknown.outcome.reason == "unknown_tool"
+
+            let d8: Driver = driver_new_fake(true, false, false, .None)
+            let bad_key: str = r#"{"goal":"close","frameId":"12345678","actions":[{"name":"key","key":"alt+f4"}]}"#
+            let destr: ToolDecision = live_process_tool_call("c8".clone(), LIVE_TOOL_NAME.clone(), bad_key, .Current, 1.0, true, mut d8, false, false, .Auto, 8, false)
+            assert destr.outcome.status == "rejected"
+            assert destr.outcome.reason == "destructive_shortcut"
+
+            // Guide-only annotations are applied.
+            let d9: Driver = driver_new_fake(false, true, false, .None)
+            let mark_args: str = r#"{"goal":"point","frameId":"12345678","actions":[{"name":"mark","x":500,"y":500,"label":"here"}]}"#
+            let mark: ToolDecision = live_process_tool_call("c9".clone(), LIVE_TOOL_NAME.clone(), mark_args, .Current, 1.0, true, mut d9, false, true, .Smart, 8, false)
+            assert mark.outcome.status == "executed"
+            assert mark.outcome.executed
+        }
+    }
+}

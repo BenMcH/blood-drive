@@ -1,0 +1,1021 @@
+namespace blood_drive
+
+struct LiveOptions {
+    pub provider: str,
+    pub model: str,
+    pub voice: str,
+    pub base_url: str,
+    pub api_key: str,
+    pub key_env: str,
+    pub approval: Approval,
+    pub dry_run: bool,
+    pub guide_only: bool,
+    pub audio: bool,
+    pub once: bool,
+    pub duration_s: u64,
+    pub max_fps: u64,
+    pub idle_ms: u64,
+    pub max_width: u64,
+    pub tag_frames: bool,
+    pub max_actions: u64,
+}
+
+struct PendingApproval {
+    pub call_id: str,
+    pub frame_id: str,
+    pub description: str,
+    pub actions: Vec<Action>,
+}
+
+struct ToolDecision {
+    pub send_output: bool,
+    pub outcome: ToolOutcome,
+    pub pending: Option<PendingApproval>,
+}
+
+fn live_out(s: str) -> () needs { std.sys.Stdio } {
+    let ok: bool = try { std.sys.Stdio.write_out_or_broken_pipe(s)? } catch { std.sys.IoError { .. } => false }
+    let _ = ok
+}
+
+fn live_outln(s: str) -> () needs { std.sys.Stdio } {
+    live_out("${s}\n")
+}
+
+fn live_errln(s: str) -> () needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+pub fn live_usage() -> str {
+    "usage: blood-drive live [options]\n\n  Text-first OpenAI Realtime session with adaptive screen-frame streaming.\n\n  --provider NAME     openai (OpenAI Realtime; default). Gemini Live is planned.\n  --model ID          Realtime model (default OPENAI_REALTIME_MODEL or gpt-realtime)\n  --voice NAME        Realtime voice when --audio is on (default OPENAI_REALTIME_VOICE or alloy)\n  --base-url URL      Realtime WebSocket URL override; local mock/loopback only unless\n                      BLOOD_DRIVE_LIVE_ALLOW_CUSTOM=1 (uses BLOOD_DRIVE_LIVE_API_KEY)\n  --live              Execute desktop actions (default is dry-run: validate only)\n  --dry-run           Explicit dry-run (default)\n  --guide-only        Only apply annotation actions; reject desktop input\n  --approval MODE     ask|smart|auto (default smart)\n  --audio             Best-effort microphone/speaker bridge (PCM16 24 kHz)\n  --input MODE        text (default; audio requires --audio)\n  --once              Exit after the first assistant turn completes\n  --duration SECONDS  Exit after this many seconds (0 = unlimited)\n  --max-fps N         Max changing-frame capture rate (default 1)\n  --idle-ms N         Capture interval when the screen is unchanged (default 2000)\n  --max-width N       Downscale frames to this width (default BLOOD_DRIVE_MAX_IMAGE_WIDTH or 1280)\n  --no-frame-tag      Send untagged frames (not recommended; frameId validation still applies)\n\nText mode reads prompts from stdin (one per line); EOF ends the session after the\ncurrent turn completes. Commands: /quit, /exit. Ctrl+C interrupts and clears\nthe overlay.\n\nEnvironment: OPENAI_API_KEY (official endpoint only), OPENAI_REALTIME_MODEL,\nOPENAI_REALTIME_VOICE, BLOOD_DRIVE_LIVE_URL, BLOOD_DRIVE_LIVE_API_KEY (custom URL),\nBLOOD_DRIVE_LIVE_ALLOW_CUSTOM=1, BLOOD_DRIVE_LIVE_AUDIO=1, BLOOD_DRIVE_LIVE_MAX_FPS,\nBLOOD_DRIVE_LIVE_IDLE_MS, BLOOD_DRIVE_FRAME_HELPER, BLOOD_DRIVE_AUDIO_HELPER.\n"
+}
+
+fn live_parse_u64(text: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(text.trim())? } catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
+}
+
+fn live_env_bool(name: str, fallback: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if config_setting(name) is .Some(v) {
+        let t: str = std.text.lower(v)
+        t == "1" || t == "true" || t == "yes" || t == "on"
+    } else {
+        fallback
+    }
+}
+
+fn live_is_loopback_url(url: str) -> bool {
+    if !(url.starts_with("ws://") || url.starts_with("wss://")) { return false }
+    let sep: u64 = if url.starts_with("wss://") { 6 } else { 5 }
+    let rest: str = url[sep..].clone()
+    let slash: Option<u64> = try { .Some(rest.find("/")?) } catch { std.NotFound { .. } => .None }
+    let authority: str = if slash is .Some(i) { rest[0..i].clone() } else { rest.clone() }
+    let at: Option<u64> = try { .Some(authority.find("@")?) } catch { std.NotFound { .. } => .None }
+    let hostport: str = if at is .Some(i) { authority[i + 1..].clone() } else { authority.clone() }
+    let host: str = if hostport.starts_with("[") {
+        let end: Option<u64> = try { .Some(hostport.find("]")?) } catch { std.NotFound { .. } => .None }
+        if end is .Some(i) { hostport[1..i].clone() } else { hostport.clone() }
+    } else {
+        let colon: Option<u64> = try { .Some(hostport.find(":")?) } catch { std.NotFound { .. } => .None }
+        if colon is .Some(i) { hostport[0..i].clone() } else { hostport.clone() }
+    }
+    let h: str = std.text.lower(host.trim())
+    h == "localhost" || h == "127.0.0.1" || h == "::1" || h.starts_with("127.")
+}
+
+/// Parse live CLI flags/env into options. Err carries a message (or "__help__").
+fn live_parse_options(args: Vec<str>, start: u64) -> Result<LiveOptions, str> needs { std.sys.Env, std.sys.Fs } {
+    let provider: str = "openai"
+    let model_arg: str = ""
+    let voice_arg: str = ""
+    let base_arg: str = ""
+    let approval_arg: str = ""
+    let dry_run: bool = true
+    let guide_only: bool = live_env_bool("BLOOD_DRIVE_GUIDE_ONLY", false)
+    let audio: bool = live_env_bool("BLOOD_DRIVE_LIVE_AUDIO", false)
+    let once: bool = false
+    let duration_s: u64 = 0
+    let max_fps_arg: Option<u64> = .None
+    let idle_ms_arg: Option<u64> = .None
+    let max_width_arg: Option<u64> = .None
+    let tag_frames: bool = true
+    let i: u64 = start
+    while i < args.len() {
+        let a: str = args.get_cloned(i) ?? ""
+        if a == "--provider" || a == "--model" || a == "--voice" || a == "--base-url" || a == "--approval" || a == "--input" || a == "--duration" || a == "--max-fps" || a == "--idle-ms" || a == "--max-width" {
+            if i + 1 >= args.len() { return Result.Err("missing value for ${a}") }
+            i += 1
+            let v: str = args.get_cloned(i) ?? ""
+            if a == "--provider" { provider = v }
+            else if a == "--model" { model_arg = v }
+            else if a == "--voice" { voice_arg = v }
+            else if a == "--base-url" { base_arg = v }
+            else if a == "--approval" { approval_arg = v }
+            else if a == "--input" {
+                if v == "audio" { audio = true }
+                else if v != "text" { return Result.Err("unknown --input mode: ${v} (want text)") }
+            } else if a == "--duration" {
+                duration_s = live_parse_u64(v, 0)
+            } else if a == "--max-fps" {
+                max_fps_arg = .Some(live_parse_u64(v, 1))
+            } else if a == "--idle-ms" {
+                idle_ms_arg = .Some(live_parse_u64(v, 2000))
+            } else if a == "--max-width" {
+                max_width_arg = .Some(live_parse_u64(v, 1280))
+            }
+        } else if a == "--live" {
+            dry_run = false
+        } else if a == "--dry-run" {
+            dry_run = true
+        } else if a == "--guide-only" {
+            guide_only = true
+        } else if a == "--audio" {
+            audio = true
+        } else if a == "--once" {
+            once = true
+        } else if a == "--no-frame-tag" {
+            tag_frames = false
+        } else if a == "--help" || a == "-h" {
+            return Result.Err("__help__")
+        } else if a.starts_with("--") {
+            return Result.Err("unknown live option: ${a}")
+        } else {
+            return Result.Err("unexpected argument: ${a}")
+        }
+        i += 1
+    }
+    let p: str = std.text.lower(provider.trim())
+    if !(p == "openai" || p == "openai-realtime" || p == "realtime") {
+        return Result.Err("live provider '${provider}' is not implemented (OpenAI Realtime is implemented; Gemini Live is planned)")
+    }
+    let model: str = if !model_arg.trim().is_empty() {
+        model_arg.trim().clone()
+    } else {
+        config_setting("OPENAI_REALTIME_MODEL") ?? config_setting("BLOOD_DRIVE_LIVE_MODEL") ?? REALTIME_DEFAULT_MODEL.clone()
+    }
+    let voice: str = if !voice_arg.trim().is_empty() {
+        voice_arg.trim().clone()
+    } else {
+        config_setting("OPENAI_REALTIME_VOICE") ?? config_setting("BLOOD_DRIVE_LIVE_VOICE") ?? REALTIME_DEFAULT_VOICE.clone()
+    }
+    let env_url: str = config_setting("BLOOD_DRIVE_LIVE_URL") ?? config_setting("OPENAI_REALTIME_URL") ?? REALTIME_OFFICIAL_URL.clone()
+    let base_url: str = if !base_arg.trim().is_empty() { base_arg.trim().clone() } else { env_url }
+    let official: bool = base_url == REALTIME_OFFICIAL_URL || base_url.starts_with("${REALTIME_OFFICIAL_URL}?")
+    let loopback: bool = live_is_loopback_url(base_url)
+    if !official {
+        if !(base_url.starts_with("ws://") || base_url.starts_with("wss://")) {
+            return Result.Err("live endpoint must start with ws:// or wss://")
+        }
+        if base_url.starts_with("ws://") && !loopback {
+            return Result.Err("refusing cleartext ws:// for a non-loopback live endpoint; use wss://")
+        }
+        if !loopback && !live_env_bool("BLOOD_DRIVE_LIVE_ALLOW_CUSTOM", false) {
+            return Result.Err("custom live endpoint requires BLOOD_DRIVE_LIVE_ALLOW_CUSTOM=1 (and BLOOD_DRIVE_LIVE_API_KEY)")
+        }
+    }
+    let api_key: str = ""
+    let key_env: str = ""
+    if official {
+        let k: Option<str> = config_setting("OPENAI_API_KEY")
+        if k is .None { return Result.Err("missing OPENAI_API_KEY for the official OpenAI Realtime endpoint") }
+        api_key = k ?? ""
+        key_env = "OPENAI_API_KEY"
+    } else {
+        let k: Option<str> = config_setting("BLOOD_DRIVE_LIVE_API_KEY")
+        if k is .None { return Result.Err("custom live endpoint requires BLOOD_DRIVE_LIVE_API_KEY (OPENAI_API_KEY is never sent to overridden URLs)") }
+        api_key = k ?? ""
+        key_env = "BLOOD_DRIVE_LIVE_API_KEY"
+    }
+    let approval_text: str = if !approval_arg.trim().is_empty() {
+        approval_arg.trim().clone()
+    } else {
+        config_setting("BLOOD_DRIVE_APPROVAL") ?? "smart".clone()
+    }
+    let approval: Option<Approval> = parse_approval(approval_text)
+    if approval is .None { return Result.Err("invalid --approval: ${approval_text} (want ask|smart|auto)") }
+    let max_fps_env: u64 = live_parse_u64(config_setting("BLOOD_DRIVE_LIVE_MAX_FPS") ?? "1", 1)
+    let idle_env: u64 = live_parse_u64(config_setting("BLOOD_DRIVE_LIVE_IDLE_MS") ?? "2000", 2000)
+    let width_env: u64 = live_parse_u64(config_setting("BLOOD_DRIVE_MAX_IMAGE_WIDTH") ?? "1280", 1280)
+    let max_fps_raw: u64 = max_fps_arg ?? max_fps_env
+    let idle_raw: u64 = idle_ms_arg ?? idle_env
+    let width_raw: u64 = max_width_arg ?? width_env
+    Result.Ok(LiveOptions {
+        provider: "openai".clone(),
+        model,
+        voice,
+        base_url,
+        api_key,
+        key_env,
+        approval: approval ?? .Smart,
+        dry_run,
+        guide_only,
+        audio,
+        once,
+        duration_s,
+        max_fps: std.num.clamp(max_fps_raw, 1u64, 10u64),
+        idle_ms: std.num.clamp(idle_raw, 100u64, 60_000u64),
+        max_width: std.num.clamp(width_raw, 160u64, 4096u64),
+        tag_frames,
+        max_actions: 8,
+    })
+}
+
+fn live_contains(values: Vec<str>, needle: str) -> bool {
+    for i in 0..values.len() {
+        if values.get_cloned(i) is .Some(v) && v == needle { return true }
+    }
+    false
+}
+
+fn live_needs_approval(approval: Approval, actions: Vec<Action>) -> bool {
+    if approval == .Auto { return false }
+    for i in 0..actions.len() {
+        let a: Action = actions.get_cloned(i) ?? Action.Wait { ms: 0 }
+        if action_needs_approval(a) { return true }
+    }
+    false
+}
+
+fn live_destructive_combo(actions: Vec<Action>) -> Option<str> {
+    for i in 0..actions.len() {
+        let a: Action = actions.get_cloned(i) ?? Action.Wait { ms: 0 }
+        match a {
+            .Key { combo } => if is_destructive_key(combo) { return .Some(combo) },
+            _ => (),
+        }
+    }
+    .None
+}
+
+/// Execute (or dry-run / guide-only) a validated, coordinate-mapped action plan.
+fn live_apply_actions(mut d: Driver, actions: Vec<Action>, dry_run: bool, guide_only: bool) -> ToolOutcome needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, LinuxInput } fails { ToolError } {
+    if dry_run {
+        let out: ToolOutcome = tool_outcome("dry-run", "dry_run", false, false, "")
+        for i in 0..actions.len() {
+            let a: Action = actions.get_cloned(i) ?? Action.Wait { ms: 0 }
+            out.unexecuted_actions.push(describe_action(a))
+        }
+        return out
+    }
+    let executed: Vec<str> = []
+    let unexecuted: Vec<str> = []
+    let failed_count: u64 = 0
+    let error: str = ""
+    let i: u64 = 0
+    while i < actions.len() {
+        let a: Action = actions.get_cloned(i) ?? Action.Wait { ms: 0 }
+        let desc: str = describe_action(a.clone())
+        if guide_only && is_input_action(a.clone()) {
+            unexecuted.push(desc)
+            i += 1
+            continue
+        }
+        let failed: Option<str> = .None
+        match a {
+            .Done { .. } | .Ask { .. } => {
+                i += 1
+                continue
+            },
+            .Wait { ms } => {
+                let wait_ms: u64 = std.num.min(ms, 3000u64)
+                std.time.sleep(std.time.millis(wait_ms.to_i64()))
+                executed.push("wait(${wait_ms}ms)".clone())
+            },
+            .Mark { .. } | .Arrow { .. } | .Draw { .. } | .Clear => {
+                failed = try { d.annotate([a.clone()])?; Option.None } catch { ToolError { message } => Option.Some(message) }
+                if failed is .None { executed.push(desc.clone()) }
+            },
+            _ => {
+                failed = try { d.apply(a.clone())?; Option.None } catch { ToolError { message } => Option.Some(message) }
+                if failed is .None { executed.push(desc.clone()) }
+            },
+        }
+        if failed is .Some(msg) {
+            failed_count += 1
+            error = msg
+            unexecuted.push(desc)
+            let j: u64 = i + 1
+            while j < actions.len() {
+                let rest: Action = actions.get_cloned(j) ?? Action.Wait { ms: 0 }
+                unexecuted.push(describe_action(rest))
+                j += 1
+            }
+            let out: ToolOutcome = if executed.len() > 0 {
+                tool_outcome("partial", "action_failed", true, false, "")
+            } else {
+                tool_outcome("failed", "action_failed", false, false, "")
+            }
+            out.count = executed.len()
+            out.failed_count = failed_count
+            out.error = error.clone()
+            out.executed_actions = executed
+            out.unexecuted_actions = unexecuted
+            return out
+        }
+        i += 1
+    }
+    if executed.len() == 0 && unexecuted.len() > 0 {
+        let out: ToolOutcome = tool_outcome("rejected", "guide_only", false, false, "")
+        out.error = "guide-only mode skips desktop input actions".clone()
+        out.unexecuted_actions = unexecuted
+        return out
+    }
+    if unexecuted.len() > 0 {
+        let out: ToolOutcome = tool_outcome("partial", "guide_only", true, false, "")
+        out.count = executed.len()
+        out.executed_actions = executed
+        out.unexecuted_actions = unexecuted
+        return out
+    }
+    let out: ToolOutcome = tool_outcome("executed", "ok", true, true, "")
+    out.count = executed.len()
+    out.executed_actions = executed
+    out
+}
+
+/// Validate and stage one propose_desktop_actions tool call. Approval-gated
+/// plans return a PendingApproval and are executed later from the event loop.
+fn live_process_tool_call(call_id: str, name: str, arguments: str, frame_check: FrameCheck, scale_y: f64, has_frame: bool, mut d: Driver, dry_run: bool, guide_only: bool, approval: Approval, max_actions: u64, action_pending: bool) -> ToolDecision needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, LinuxInput } {
+    if name != LIVE_TOOL_NAME {
+        let out: ToolOutcome = tool_outcome("rejected", "unknown_tool", false, false, "")
+        out.error = "unknown tool: ${name}"
+        return ToolDecision { send_output: true, outcome: out, pending: .None }
+    }
+    if action_pending {
+        let out: ToolOutcome = tool_outcome("rejected", "action_pending", false, false, "")
+        out.error = "another action proposal is already awaiting approval".clone()
+        return ToolDecision { send_output: true, outcome: out, pending: .None }
+    }
+    let proposal_res: Result<ToolProposal, BadInput> = try {
+        Result.Ok(parse_propose_arguments(arguments)?)
+    } catch {
+        BadInput { message } => Result.Err(BadInput { message }),
+    }
+    if proposal_res is .Err(bad) {
+        let msg: str = match bad { BadInput { message } => message.clone() }
+        let out: ToolOutcome = tool_outcome("rejected", "invalid_arguments", false, false, "")
+        out.error = msg
+        return ToolDecision { send_output: true, outcome: out, pending: .None }
+    }
+    let proposal: ToolProposal = match proposal_res { .Ok(v) => v, .Err(_) => ToolProposal { goal: "".clone(), frame_id: "".clone(), actions: [] } }
+    if validate_plan(proposal.actions.clone(), max_actions) is .Some(problem) {
+        let out: ToolOutcome = tool_outcome("rejected", "invalid_plan", false, false, proposal.frame_id.clone())
+        out.error = problem
+        return ToolDecision { send_output: true, outcome: out, pending: .None }
+    }
+    let check: FrameCheck = frame_check
+    if !has_frame || check is .Unknown {
+        let out: ToolOutcome = tool_outcome("rejected", "unknown_frame", false, false, proposal.frame_id.clone())
+        out.error = "frameId does not match a recently seen frame".clone()
+        return ToolDecision { send_output: true, outcome: out, pending: .None }
+    }
+    if check is .Stale {
+        let out: ToolOutcome = tool_outcome("rejected", "stale_frame", false, false, proposal.frame_id.clone())
+        out.error = "frameId is stale; use the frameId from the latest frame footer".clone()
+        return ToolDecision { send_output: true, outcome: out, pending: .None }
+    }
+    let mapped_res: Result<Vec<Action>, BadInput> = try {
+        Result.Ok(map_live_actions(proposal.actions.clone(), scale_y)?)
+    } catch {
+        BadInput { message } => Result.Err(BadInput { message }),
+    }
+    if mapped_res is .Err(bad) {
+        let msg: str = match bad { BadInput { message } => message.clone() }
+        let out: ToolOutcome = tool_outcome("rejected", "invalid_actions", false, false, proposal.frame_id.clone())
+        out.error = msg
+        return ToolDecision { send_output: true, outcome: out, pending: .None }
+    }
+    let mapped: Vec<Action> = match mapped_res { .Ok(v) => v, .Err(_) => [] }
+    if live_destructive_combo(mapped.clone()) is .Some(combo) {
+        let out: ToolOutcome = tool_outcome("rejected", "destructive_shortcut", false, false, proposal.frame_id.clone())
+        out.error = "refused destructive shortcut: ${combo}"
+        return ToolDecision { send_output: true, outcome: out, pending: .None }
+    }
+    if !dry_run && !guide_only && live_needs_approval(approval, mapped.clone()) {
+        let desc: str = describe_actions(mapped.clone())
+        let pending: PendingApproval = PendingApproval {
+            call_id: call_id.clone(),
+            frame_id: proposal.frame_id.clone(),
+            description: desc.clone(),
+            actions: mapped.clone(),
+        }
+        let out: ToolOutcome = tool_outcome("pending", "approval_required", false, false, proposal.frame_id.clone())
+        out.error = "awaiting user approval".clone()
+        return ToolDecision { send_output: false, outcome: out, pending: .Some(pending) }
+    }
+    let exec_res: Result<ToolOutcome, ToolError> = try {
+        Result.Ok(live_apply_actions(mut d, mapped.clone(), dry_run, guide_only)?)
+    } catch {
+        ToolError { message } => Result.Err(ToolError { message }),
+    }
+    if exec_res is .Err(terr) {
+        let msg: str = match terr { ToolError { message } => message.clone() }
+        let out: ToolOutcome = tool_outcome("failed", "execution_error", false, false, proposal.frame_id.clone())
+        out.error = msg
+        return ToolDecision { send_output: true, outcome: out, pending: .None }
+    }
+    let outcome: ToolOutcome = match exec_res { .Ok(v) => v, .Err(_) => tool_outcome("failed", "execution_error", false, false, proposal.frame_id.clone()) }
+    if outcome.frame_id.is_empty() { outcome.frame_id = proposal.frame_id.clone() }
+    ToolDecision { send_output: true, outcome, pending: .None }
+}
+
+fn live_dispose_pending_approval(mut d: Driver, p: PendingApproval, approved: bool, frame_still_current: bool) -> ToolOutcome needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, LinuxInput } {
+    if !approved {
+        let out: ToolOutcome = tool_outcome("rejected", "user_denied", false, false, p.frame_id.clone())
+        out.error = "action was not approved by the user".clone()
+        return out
+    }
+    if !frame_still_current {
+        let out: ToolOutcome = tool_outcome("rejected", "stale_frame", false, false, p.frame_id.clone())
+        out.error = "frameId became stale while waiting for approval".clone()
+        return out
+    }
+    let res: Result<ToolOutcome, ToolError> = try {
+        Result.Ok(live_apply_actions(mut d, p.actions.clone(), false, false)?)
+    } catch {
+        ToolError { message } => Result.Err(ToolError { message }),
+    }
+    if res is .Err(terr) {
+        let msg: str = match terr { ToolError { message } => message.clone() }
+        let out: ToolOutcome = tool_outcome("failed", "execution_error", false, false, p.frame_id.clone())
+        out.error = msg
+        return out
+    }
+    let outcome: ToolOutcome = match res { .Ok(v) => v, .Err(_) => tool_outcome("failed", "execution_error", false, false, p.frame_id.clone()) }
+    outcome.frame_id = p.frame_id.clone()
+    outcome
+}
+
+fn live_audio_helper_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_DRIVE_AUDIO_HELPER") is .Some(p) && !p.trim().is_empty() {
+        return p.trim().clone()
+    }
+    "helpers/live_audio.py".clone()
+}
+
+fn live_audio_probe() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let helper: str = live_audio_helper_path()
+    let exists: bool = try { std.sys.Fs.exists(helper.clone())? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        live_outln("[live] audio disabled: helper not found at ${helper} (set BLOOD_DRIVE_AUDIO_HELPER); continuing in text mode")
+        return false
+    }
+    let cmd: std.sys.Command = std.sys.command("python3")
+    std.sys.arg(mut cmd, helper)
+    std.sys.arg(mut cmd, "--probe")
+    std.sys.timeout(mut cmd, 5_000_000_000u64)
+    let out: std.sys.BytesOutput = try { std.sys.run_bytes(cmd, 65_536u64)? } catch {
+        std.sys.IoError { .. } => {
+            live_outln("[live] audio disabled: could not run audio helper; continuing in text mode")
+            return false
+        },
+    }
+    match out.status {
+        .Code { code } => if code == 0 { return true } else {
+            let detail: str = try { std.text.from_utf8(out.stdout.clone())? } catch { std.Malformed { .. } => "audio tools unavailable".clone() }
+            live_outln("[live] audio disabled: ${detail.trim()}; continuing in text mode")
+            return false
+        },
+        _ => {
+            live_outln("[live] audio disabled: helper failed; continuing in text mode")
+            return false
+        },
+    }
+    false
+}
+
+fn live_audio_record_once(record_ms: u64) -> Result<str, str> needs { std.sys.Env, std.sys.Process } {
+    let helper: str = live_audio_helper_path()
+    let cmd: std.sys.Command = std.sys.command("python3")
+    std.sys.arg(mut cmd, helper)
+    std.sys.arg(mut cmd, "--record-ms")
+    std.sys.arg(mut cmd, "${record_ms}")
+    std.sys.timeout(mut cmd, 5_000_000_000u64)
+    let out: std.sys.BytesOutput = try { std.sys.run_bytes(cmd, 1_048_576u64)? } catch { std.sys.IoError { .. } => return Result.Err("could not run audio recorder") }
+    let text: str = try { std.text.from_utf8(out.stdout.clone())? } catch { std.Malformed { .. } => return Result.Err("audio helper returned non-UTF-8") }
+    match out.status {
+        .Code { code } => if code != 0 { return Result.Err(text.trim().clone()) },
+        _ => return Result.Err("audio helper failed"),
+    }
+    let v: Option<std.json.Value> = try { Option.Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => Option.None }
+    if v is .Some(val) {
+        if val.get_view("audio") is .Some(a) {
+            if a.as_str() is .Some(s) { return Result.Ok(s.clone()) }
+        }
+        if val.get_view("error") is .Some(e) {
+            if e.as_str() is .Some(s) { return Result.Err(s.clone()) }
+        }
+    }
+    Result.Err("audio helper returned invalid JSON")
+}
+
+fn live_audio_play_once(delta_b64: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    let helper: str = live_audio_helper_path()
+    let cmd: std.sys.Command = std.sys.command("python3")
+    std.sys.arg(mut cmd, helper)
+    std.sys.arg(mut cmd, "--play")
+    std.sys.arg(mut cmd, delta_b64.clone())
+    std.sys.timeout(mut cmd, 5_000_000_000u64)
+    let out: std.sys.BytesOutput = try { std.sys.run_bytes(cmd, 65_536u64)? } catch { std.sys.IoError { .. } => return false }
+    match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+pub fn live_cli(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Signals, std.os.Libc, LinuxInput } {
+    let parsed: Result<LiveOptions, str> = live_parse_options(args, start)
+    if parsed is .Err(msg) {
+        if msg == "__help__" {
+            live_out(live_usage())
+            return 0
+        }
+        live_errln("live: ${msg}")
+        live_out(live_usage())
+        return 2
+    }
+    let opts: LiveOptions = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return 2,
+    }
+    let endpoint: str = realtime_endpoint_url(opts.base_url.clone(), opts.model.clone())
+    let loopback: bool = live_is_loopback_url(endpoint)
+    let dial_cfg: http.WsDialConfig = if loopback {
+        http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 10_000u64 }
+    } else {
+        http.WsDialConfig { connect_timeout_ms: 10_000u64 }
+    }
+    let screen_region: Option<Region> = region_from_env()
+    let capture: str = env_or("BLOOD_DRIVE_CAPTURE", "")
+    let input: str = env_or("BLOOD_DRIVE_INPUT", "")
+    let overlay: str = env_or("BLOOD_DRIVE_OVERLAY", "")
+    let provider_line: str = "openai-realtime:${opts.model} key=${redact_secret(opts.api_key.clone())}"
+    let d: Driver = driver_new(false, opts.guide_only, opts.dry_run, screen_region, capture, input, overlay, provider_line.clone())
+    let stream_cfg: StreamConfig = StreamConfig {
+        max_fps: opts.max_fps,
+        idle_ms: opts.idle_ms,
+        max_width: opts.max_width,
+        tag_frames: opts.tag_frames,
+    }
+    let stream: FrameStream = FrameStream.new()
+
+    live_outln("blood-drive live | provider=openai-realtime | model=${opts.model} | voice=${opts.voice} | endpoint=${mask_base_url(endpoint.clone())} | key=${redact_secret(opts.api_key.clone())} (${opts.key_env})")
+    live_outln("platform: ${d.info.kind_name()}/${d.info.session_name()} capture=${d.info.capture_backend} input=${d.info.input_backend} overlay=${d.info.overlay_backend} | approval=${opts.approval.name()} | dry_run=${opts.dry_run} | guide_only=${opts.guide_only} | audio=${opts.audio} | max_fps=${opts.max_fps} idle_ms=${opts.idle_ms}")
+    if !opts.dry_run && !opts.guide_only {
+        live_outln("[live] desktop input enabled (approval=${opts.approval.name()}); press Ctrl+C or type /quit to stop")
+    } else if opts.dry_run {
+        live_outln("[live] dry-run: proposals are validated and reported but no input or annotations are executed (pass --live to act)")
+    }
+    let audio_enabled: bool = if opts.audio {
+        live_outln("[live] audio requested: microphone audio and screen frames will be sent to the provider")
+        live_audio_probe()
+    } else {
+        false
+    }
+
+    let auth_header: str = "Bearer ${opts.api_key}"
+    let headers: [(str, str)] = [("Authorization", auth_header)]
+    let conn: http.WsConn = try {
+        http.WsConn.connect(endpoint.clone(), headers, Option.None, dial_cfg)?
+    } catch {
+        conn_err => {
+            let why: str = match conn_err {
+                http.WsConnError.Protocol(e) => "protocol error: ${e}",
+                http.WsConnError.Transport(e) => "network/TLS or handshake error: ${e}",
+            }
+            live_errln("live: connection failed (${why}); check endpoint, credential, network and model access")
+            return 1
+        },
+    }
+
+    // Signal watcher for Ctrl+C / SIGTERM.
+    let watcher: std.sys.SignalWatcher = try {
+        std.sys.Signals.open([.Int, .Term])?
+    } catch {
+        std.sys.IoError { .. } => {
+            live_errln("live: could not install signal watcher")
+            conn.close(http.WsClose.normal(), 2000u64)
+            return 1
+        },
+    }
+
+    // Non-blocking stdin line reader.
+    let flags: i32 = try { std.os.Libc.fcntl(0i32, 3i32, 0i32)? } catch { std.os.Errno { .. } => 0i32 }
+    let _ = try { std.os.Libc.fcntl(0i32, 4i32, flags | std.os.O_NONBLOCK)? } catch { std.os.Errno { .. } => -1i32 }
+    let stdin_fd: std.os.Fd = std.os.from_raw(0i32)
+    let reader: std.io.FdLineReader = std.io.FdLineReader.new(move stdin_fd, "stdin", std.io.Options.default())
+
+    // Send session.update immediately after connect.
+    let session_msg: str = build_session_update(audio_enabled, opts.voice.clone())
+    let send_session: bool = try {
+        conn.send_text(session_msg, std.sys.Clock.now() + 5_000_000_000u64)?;
+        true
+    } catch {
+        http.WsConnError.Protocol(_) => false,
+        http.WsConnError.Transport(_) => false,
+    }
+    if !send_session {
+        live_errln("live: failed to send session.update")
+        reader.close_quiet()
+        let _ = try { std.sys.Signals.close(watcher)? } catch { std.sys.IoError { .. } => live_errln("[live] warning: could not close signal watcher") }
+        conn.close(http.WsClose.normal(), 2000u64)
+        return 1
+    }
+
+    let session_ready: bool = false
+    let response_active: bool = false
+    let awaiting_turn: bool = false
+    let needs_followup: bool = false
+    let pending_approval: Option<PendingApproval> = .None
+    let pending_prompts: Vec<str> = []
+    let seen_calls: Vec<str> = []
+    let current: Option<StreamFrame> = .None
+    let sent_revision: u64 = 0
+    let stdin_eof: bool = false
+    let stop_requested: bool = false
+    let next_capture_ms: u64 = 0
+    let next_audio_ms: u64 = 0
+    let started_ms: u64 = std.sys.Clock.now() / 1_000_000
+    let assistant_printed: bool = false
+    let first_turn_done: bool = false
+    let audio_on: bool = audio_enabled
+    let audio_warned: bool = false
+
+    while !stop_requested {
+        let now_ms: u64 = std.sys.Clock.now() / 1_000_000
+        if opts.duration_s > 0 && now_ms >= started_ms + opts.duration_s * 1000u64 {
+            live_outln("[live] duration reached; stopping")
+            stop_requested = true
+            break
+        }
+        let sig: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(watcher)? } catch { std.sys.IoError { .. } => Option.None }
+        if sig is .Some(s) {
+            live_outln("[live] interrupt (${s}); stopping and clearing overlay")
+            stop_requested = true
+            break
+        }
+
+        // Adaptive capture.
+        if now_ms >= next_capture_ms {
+            let poll_res: Result<Option<StreamFrame>, ToolError> = try {
+                Result.Ok(stream.poll(mut d, stream_cfg)?)
+            } catch {
+                ToolError { message } => Result.Err(ToolError { message }),
+            }
+            if poll_res is .Err(terr) {
+                let msg: str = match terr { ToolError { message } => message.clone() }
+                live_errln("[live] capture failed: ${msg}")
+                next_capture_ms = now_ms + FrameStream.capture_interval_ms(stream_cfg, false)
+            } else {
+                let maybe_frame: Option<StreamFrame> = match poll_res { .Ok(v) => v, .Err(_) => Option.None }
+                if maybe_frame is .Some(frame) {
+                    let rev: u64 = frame.revision
+                    let fid: str = frame.frame_id.clone()
+                    let fw: u64 = frame.image_width
+                    let fh: u64 = frame.image_height
+                    let fch: u64 = frame.content_height
+                    let sy: f64 = frame.scale_y
+                    let fbackend: str = frame.backend.clone()
+                    current = .Some(frame)
+                    live_outln("[live] frame rev=${rev} id=${fid} ${fw}x${fh} (screen ${fch}, scaleY=${std.text.fmt_f64_fixed(sy, 4)}) via ${fbackend}")
+                    next_capture_ms = now_ms + FrameStream.capture_interval_ms(stream_cfg, true)
+                } else {
+                    next_capture_ms = now_ms + FrameStream.capture_interval_ms(stream_cfg, false)
+                }
+            }
+        }
+
+        // Push latest frame to the model once the session is ready.
+        if session_ready && current is .Some(cf) && sent_revision != cf.revision {
+            let rev: u64 = cf.revision
+            let ctx: str = frame_context_text(cf.frame_id.clone(), rev, cf.image_width, cf.image_height, cf.content_height, cf.scale_y)
+            let data_url: str = png_data_url(cf.png.clone())
+            let item: str = build_frame_message_item(ctx, data_url)
+            let ok: bool = try { conn.send_text(item, std.sys.Clock.now() + 5_000_000_000u64)?; true } catch { http.WsConnError.Protocol(_) => false, http.WsConnError.Transport(_) => false }
+            if ok { sent_revision = rev }
+        }
+
+        // Best-effort microphone chunk loop (one-shot helper process).
+        if audio_on && now_ms >= next_audio_ms {
+            let rec_res: Result<str, str> = live_audio_record_once(100u64)
+            match rec_res {
+                .Err(msg) => {
+                    live_outln("[live] audio disabled: ${msg}")
+                    audio_on = false
+                },
+                .Ok(b64) => {
+                    if !b64.is_empty() {
+                        let msg: str = build_audio_append(b64)
+                        let ok: bool = try { conn.send_text(msg, std.sys.Clock.now() + 5_000_000_000u64)?; true } catch { http.WsConnError.Protocol(_) => false, http.WsConnError.Transport(_) => false }
+                        if !ok { audio_on = false }
+                    }
+                    next_audio_ms = now_ms + 100
+                },
+            }
+        }
+
+        // Poll stdin lines (non-blocking).
+        let lines_done: bool = false
+        let line_budget: u64 = 0
+        while !lines_done && line_budget < 8 {
+            line_budget += 1
+            let lr: std.io.LineRead = try {
+                reader.try_next_line_bytes()?
+            } catch {
+                std.sys.IoError { .. } => std.io.LineRead.Eof,
+                std.io.TooLong { .. } => std.io.LineRead.Eof,
+            }
+            match lr {
+                .NeedMore => lines_done = true,
+                .Eof => {
+                    stdin_eof = true
+                    lines_done = true
+                },
+                .Line { bytes } => {
+                    let line_opt: Option<str> = try { Option.Some(std.text.from_utf8(bytes)?) } catch { std.Malformed { .. } => Option.None }
+                    if line_opt is .Some(raw_line) {
+                        let line: str = raw_line.trim().clone()
+                        if line.is_empty() { continue }
+                        if line == "/quit" || line == "/exit" {
+                            live_outln("[live] user quit")
+                            stop_requested = true
+                            break
+                        }
+                        let l: str = std.text.lower(line.clone())
+                        if pending_approval is .Some(pa) {
+                            let approved: bool = l == "y" || l == "yes"
+                            let p_call_id: str = pa.call_id.clone()
+                            let p_frame_id: str = pa.frame_id.clone()
+                            let p_desc: str = pa.description.clone()
+                            let p_actions: Vec<Action> = pa.actions.clone()
+                            pending_approval = .None
+                            let still_current: bool = current is .Some(cf) && cf.frame_id == p_frame_id && stream.check_frame_id(p_frame_id.clone()) is .Current
+                            let pending_full: PendingApproval = PendingApproval { call_id: p_call_id.clone(), frame_id: p_frame_id.clone(), description: p_desc.clone(), actions: p_actions }
+                            let outcome: ToolOutcome = live_dispose_pending_approval(mut d, pending_full, approved, still_current)
+                            live_outln("[live] approval ${if approved { "granted" } else { "denied" }} for ${p_desc}")
+                            live_outln("[live] tool ${p_call_id} -> ${outcome.status}/${outcome.reason} executed=${outcome.executed} count=${outcome.count}")
+                            let out_json: str = outcome.to_json()
+                            let fmsg: str = build_function_call_output_item(p_call_id.clone(), out_json)
+                            let ok: bool = try { conn.send_text(fmsg, std.sys.Clock.now() + 5_000_000_000u64)?; true } catch { http.WsConnError.Protocol(_) => false, http.WsConnError.Transport(_) => false }
+                            if ok {
+                                if response_active {
+                                    needs_followup = true
+                                } else {
+                                    let rc: str = build_response_create()
+                                    let _ = try { conn.send_text(rc, std.sys.Clock.now() + 5_000_000_000u64)?; true } catch { http.WsConnError.Protocol(_) => false, http.WsConnError.Transport(_) => false }
+                                    awaiting_turn = true
+                                }
+                            }
+                        } else {
+                            pending_prompts.push(line.clone())
+                        }
+                    }
+                },
+            }
+        }
+
+        // Dispatch queued prompts once ready.
+        while session_ready && pending_prompts.len() > 0 && !stop_requested {
+            let prompt_opt: Option<str> = try { Option.Some(pending_prompts.swap_remove(0)?) } catch { std.NotFound { .. } => Option.None }
+            let prompt: str = prompt_opt ?? ""
+            if prompt.is_empty() { continue }
+            let data_url: str = if current is .Some(cf) { png_data_url(cf.png.clone()) } else { "".clone() }
+            let ctx: str = if current is .Some(cf) {
+                frame_context_text(cf.frame_id.clone(), cf.revision, cf.image_width, cf.image_height, cf.content_height, cf.scale_y)
+            } else {
+                "Screen frame unavailable; answer conversationally.".clone()
+            }
+            let item: str = build_user_prompt_item(prompt.clone(), ctx, data_url)
+            let send_item: bool = try { conn.send_text(item, std.sys.Clock.now() + 5_000_000_000u64)?; true } catch { http.WsConnError.Protocol(_) => false, http.WsConnError.Transport(_) => false }
+            let rc: str = build_response_create()
+            let send_rc: bool = try { conn.send_text(rc, std.sys.Clock.now() + 5_000_000_000u64)?; true } catch { http.WsConnError.Protocol(_) => false, http.WsConnError.Transport(_) => false }
+            if send_item && send_rc {
+                awaiting_turn = true
+                if current is .Some(cf) { sent_revision = cf.revision }
+                live_outln("[live] prompt -> ${prompt}")
+            } else {
+                live_errln("[live] failed to send prompt")
+                stop_requested = true
+            }
+        }
+
+        // Receive one WebSocket event (short poll keeps capture/stdin responsive).
+        let deadline: u64 = std.sys.Clock.now() + 25_000_000u64
+        let ev_opt: Option<http.WsEvent> = try {
+            conn.next_event(deadline)?
+        } catch {
+            http.WsConnError.Transport(err) => {
+                match err {
+                    http.FetchError.Timeout { .. } => Option.None,
+                    _ => {
+                        live_errln("[live] websocket connection error; stopping")
+                        stop_requested = true
+                        Option.None
+                    },
+                }
+            },
+            http.WsConnError.Protocol(err) => {
+                live_errln("[live] websocket protocol error: ${err}; stopping")
+                stop_requested = true
+                Option.None
+            },
+        }
+        if ev_opt is .Some(ws_ev) {
+            match ws_ev {
+                http.WsEvent.Message(msg) => match msg {
+                    http.WsMessage.Text(txt) => {
+                        if parse_realtime_event(txt) is .Some(ev) {
+                            if ev.kind == "session.updated" {
+                                session_ready = true
+                                live_outln("[live] session ready")
+                            } else if ev.kind == "response.created" {
+                                response_active = true
+                                awaiting_turn = true
+                            } else if ev.kind == "response.done" {
+                                response_active = false
+                                let st: str = if ev.status.is_empty() { "completed".clone() } else { ev.status.clone() }
+                                if assistant_printed {
+                                    live_out("\n")
+                                    assistant_printed = false
+                                }
+                                live_outln("[live] response done (${st})")
+                                if st == "cancelled" || st == "canceled" || st == "failed" {
+                                    needs_followup = false
+                                    awaiting_turn = false
+                                    if st == "failed" { first_turn_done = true }
+                                } else if needs_followup && pending_approval is .None {
+                                    needs_followup = false
+                                    let rc: str = build_response_create()
+                                    let ok: bool = try { conn.send_text(rc, std.sys.Clock.now() + 5_000_000_000u64)?; true } catch { http.WsConnError.Protocol(_) => false, http.WsConnError.Transport(_) => false }
+                                    if !ok { awaiting_turn = false }
+                                } else if pending_approval is .None {
+                                    awaiting_turn = false
+                                    first_turn_done = true
+                                    if opts.once { stop_requested = true }
+                                }
+                            } else if ev.kind == "response.cancelled" || ev.kind == "response.canceled" {
+                                response_active = false
+                                if pending_approval is .None {
+                                    needs_followup = false
+                                    awaiting_turn = false
+                                    if assistant_printed { live_out("\n"); assistant_printed = false }
+                                    live_outln("[live] response cancelled")
+                                }
+                            } else if ev.kind == "response.output_text.delta" || ev.kind == "response.output_audio_transcript.delta" || ev.kind == "response.audio_transcript.delta" {
+                                if !ev.delta.is_empty() {
+                                    if !assistant_printed {
+                                        live_out("[assistant] ")
+                                        assistant_printed = true
+                                    }
+                                    live_out(ev.delta.clone())
+                                }
+                            } else if ev.kind == "response.output_text.done" {
+                                if !ev.text.is_empty() && !assistant_printed {
+                                    live_outln("[assistant] ${ev.text}")
+                                } else if assistant_printed {
+                                    live_out("\n")
+                                    assistant_printed = false
+                                }
+                            } else if ev.kind == "response.output_audio_transcript.done" || ev.kind == "response.audio_transcript.done" {
+                                if !ev.transcript.is_empty() && !assistant_printed {
+                                    live_outln("[assistant] ${ev.transcript}")
+                                } else if assistant_printed {
+                                    live_out("\n")
+                                    assistant_printed = false
+                                }
+                            } else if ev.kind == "response.output_audio.delta" || ev.kind == "response.audio.delta" {
+                                if audio_on && !ev.delta.is_empty() {
+                                    let played: bool = live_audio_play_once(ev.delta.clone())
+                                    if !played && !audio_warned {
+                                        live_errln("[live] audio playback failed (continuing without speaker audio)")
+                                        audio_warned = true
+                                    }
+                                }
+                            } else if ev.kind == "conversation.item.input_audio_transcription.completed" {
+                                if !ev.transcript.is_empty() { live_outln("[user audio] ${ev.transcript}") }
+                            } else if ev.kind == "input_audio_buffer.speech_started" {
+                                if audio_on { live_outln("[live] speech started") }
+                            } else if ev.kind == "input_audio_buffer.speech_stopped" || ev.kind == "input_audio_buffer.committed" || ev.kind == "response.function_call_arguments.delta" || ev.kind == "response.output_item.added" || ev.kind == "response.content_part.added" || ev.kind == "response.content_part.done" || ev.kind == "rate_limits.updated" {
+                                // Acknowledged; no host action needed.
+                            } else if ev.is_error || ev.kind == "error" {
+                                let code: str = if ev.error_code.is_empty() { "error".clone() } else { ev.error_code.clone() }
+                                let msg: str = if ev.error_message.is_empty() { "server reported an error".clone() } else { ev.error_message.clone() }
+                                live_errln("[live] server error (${code}): ${msg}")
+                                if !session_ready {
+                                    stop_requested = true
+                                } else if awaiting_turn && pending_approval is .None {
+                                    response_active = false
+                                    awaiting_turn = false
+                                    needs_followup = false
+                                }
+                            } else if ev.kind == "response.function_call_arguments.done" || (ev.kind == "response.output_item.done" && ev.item_type == "function_call") {
+                                let is_call: bool = if ev.kind == "response.output_item.done" {
+                                    ev.item_type == "function_call" && !ev.call_id.is_empty()
+                                } else {
+                                    ev.name == LIVE_TOOL_NAME && !ev.call_id.is_empty()
+                                }
+                                if is_call && !live_contains(seen_calls.clone(), ev.call_id.clone()) {
+                                    seen_calls.push(ev.call_id.clone())
+                                    let parsed_args: Result<ToolProposal, BadInput> = try {
+                                        Result.Ok(parse_propose_arguments(ev.arguments.clone())?)
+                                    } catch {
+                                        BadInput { message } => Result.Err(BadInput { message }),
+                                    }
+                                    let actual_check: FrameCheck = match parsed_args {
+                                        .Ok(p) => stream.check_frame_id(p.frame_id.clone()),
+                                        .Err(_) => .Unknown,
+                                    }
+                                    let scale_y: f64 = if current is .Some(cf) { cf.scale_y } else { 1.0 }
+                                    let has_frame: bool = current is .Some(_)
+                                    let pending_now: bool = pending_approval is .Some(_)
+                                    let decision: ToolDecision = live_process_tool_call(ev.call_id.clone(), ev.name.clone(), ev.arguments.clone(), actual_check, scale_y, has_frame, mut d, opts.dry_run, opts.guide_only, opts.approval, opts.max_actions, pending_now)
+                                    if decision.pending is .Some(p) {
+                                        pending_approval = .Some(PendingApproval { call_id: p.call_id.clone(), frame_id: p.frame_id.clone(), description: p.description.clone(), actions: p.actions.clone() })
+                                        live_outln("[live] approve ${p.description}? [y/N]")
+                                    } else if decision.send_output {
+                                        let out: ToolOutcome = decision.outcome
+                                        live_outln("[live] tool ${ev.call_id} -> ${out.status}/${out.reason} executed=${out.executed} count=${out.count}")
+                                        if !out.error.is_empty() { live_outln("[live] tool error: ${out.error}") }
+                                        let out_json: str = out.to_json()
+                                        let fmsg: str = build_function_call_output_item(ev.call_id.clone(), out_json)
+                                        let ok: bool = try { conn.send_text(fmsg, std.sys.Clock.now() + 5_000_000_000u64)?; true } catch { http.WsConnError.Protocol(_) => false, http.WsConnError.Transport(_) => false }
+                                        if ok {
+                                            if response_active {
+                                                needs_followup = true
+                                            } else {
+                                                let rc: str = build_response_create()
+                                                let rc_ok: bool = try { conn.send_text(rc, std.sys.Clock.now() + 5_000_000_000u64)?; true } catch { http.WsConnError.Protocol(_) => false, http.WsConnError.Transport(_) => false }
+                                                if rc_ok { awaiting_turn = true }
+                                            }
+                                        } else {
+                                            stop_requested = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    http.WsMessage.Binary(_) => (),
+                },
+                http.WsEvent.Ping(_) => (),
+                http.WsEvent.Pong(_) => (),
+                http.WsEvent.Closed(closed) => {
+                    live_outln("[live] websocket closed (${closed}); stopping")
+                    stop_requested = true
+                },
+                http.WsEvent.Opened { .. } => (),
+            }
+        }
+
+        // If stdin closed while awaiting approval, reject the pending plan so
+        // the turn can finish and the session exits cleanly.
+        if stdin_eof && pending_approval is .Some(pa) && !stop_requested {
+            let p_call_id: str = pa.call_id.clone()
+            let p_frame_id: str = pa.frame_id.clone()
+            let p_desc: str = pa.description.clone()
+            pending_approval = .None
+            let out: ToolOutcome = tool_outcome("rejected", "user_cancelled", false, false, p_frame_id.clone())
+            out.error = "stdin closed before approval".clone()
+            live_outln("[live] approval cancelled for ${p_desc} (stdin closed)")
+            live_outln("[live] tool ${p_call_id} -> ${out.status}/${out.reason} executed=false count=0")
+            let fmsg: str = build_function_call_output_item(p_call_id.clone(), out.to_json())
+            let ok: bool = try { conn.send_text(fmsg, std.sys.Clock.now() + 5_000_000_000u64)?; true } catch { http.WsConnError.Protocol(_) => false, http.WsConnError.Transport(_) => false }
+            if ok {
+                if response_active {
+                    needs_followup = true
+                } else {
+                    let rc: str = build_response_create()
+                    let rc_ok: bool = try { conn.send_text(rc, std.sys.Clock.now() + 5_000_000_000u64)?; true } catch { http.WsConnError.Protocol(_) => false, http.WsConnError.Transport(_) => false }
+                    if rc_ok { awaiting_turn = true }
+                }
+            }
+        }
+
+        // EOF shutdown: finish pending prompts/turns before ending.
+        if stdin_eof && !stop_requested {
+            if pending_prompts.len() == 0 && pending_approval is .None && !awaiting_turn && !response_active && !needs_followup {
+                live_outln("[live] stdin closed; ending session")
+                stop_requested = true
+            }
+        }
+    }
+
+    if pending_approval is .Some(pa) {
+        live_outln("[live] cancelling pending approval for ${pa.description}")
+        pending_approval = .None
+    }
+    let clear_ok: bool = try {
+        d.stop(true)?
+        true
+    } catch {
+        ToolError { .. } => false,
+    }
+    if !clear_ok {
+        live_errln("[live] overlay clear failed or no overlay backend")
+    }
+    let _ = first_turn_done;
+    reader.close_quiet()
+    let _ = try { std.sys.Signals.close(watcher)? } catch { std.sys.IoError { .. } => live_errln("[live] warning: could not close signal watcher") }
+    conn.close(http.WsClose.normal(), 2000u64)
+    live_outln("[live] stopped; overlay cleared")
+    0
+}

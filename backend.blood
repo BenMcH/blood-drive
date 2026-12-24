@@ -18,6 +18,11 @@ pub fn backend_capture(info: PlatformInfo, crop: Option<Region>, override: str) 
     if name == "fake" {
         let w: u64 = env_u64_or("BLOOD_DRIVE_FAKE_WIDTH", 1280)
         let h: u64 = env_u64_or("BLOOD_DRIVE_FAKE_HEIGHT", 720)
+        if std.sys.Env.var("BLOOD_DRIVE_FAKE_VARY") is .Some(v) && std.text.lower(v.trim()) != "0" && std.text.lower(v.trim()) != "false" {
+            let parity: u64 = (std.sys.Clock.now() / 200_000_000u64) % 2u64
+            let png: Vec<u8> = if parity == 0 { tiny_png() } else { std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC", .Standard) ?? tiny_png() }
+            return CaptureResult { png: png.clone(), width: w, height: h, backend: "fake".clone() }
+        }
         return CaptureResult { png: tiny_png(), width: w, height: h, backend: "fake".clone() }
     }
     if name == "none" || name == "unsupported" {

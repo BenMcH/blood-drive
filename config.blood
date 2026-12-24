@@ -531,6 +531,19 @@ pub fn load_config(provider_arg: str, model_arg: str, base_arg: str, style_arg: 
     }
 }
 
+/// Look up a trimmed setting from the process environment, then `.env`
+/// (`BLOOD_DRIVE_ENV_FILE` overrides `.env`). Used by live/realtime mode.
+pub fn config_setting(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let env_file: str = if std.sys.Env.var("BLOOD_DRIVE_ENV_FILE") is .Some(p) && !p.trim().is_empty() { p } else { ".env" }
+    let entries: Vec<(str, str)> = try { load_env_file(env_file)? } catch { BadInput { .. } => [] }
+    if setting(entries, name) is .Some(v) {
+        let t: str = v.trim().clone()
+        if t.is_empty() { .None } else { .Some(t) }
+    } else {
+        .None
+    }
+}
+
 /// Redacted secret status for doctor output.
 pub fn redact_secret(value: str) -> str {
     if value.is_empty() { "(none)".clone() } else { "set (${value.len()} chars)".clone() }

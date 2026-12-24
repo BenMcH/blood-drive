@@ -64,12 +64,15 @@ Verified on this repository's Ubuntu 24.04 test host:
 | Windows click-through overlay via WPF helper (PID-file clear) | implemented; pure command/spawn tests on Linux; not run on Windows hardware |
 | Windows Accessibility tree dump (`ax` helper, UIAutomation) | implemented (best effort); not run on Windows hardware |
 | Windows Graphics Capture / multi-display DPI verification | planned / unverified |
-| Realtime voice / continuous video stream | planned |
+| OpenAI Realtime live mode (`live`) | text-first implemented + mock WS end-to-end verified; adaptive tagged screen frames, frameId stale-rejection, tool approval/execution; official endpoint and real audio hardware untested |
+| Realtime audio / voice bridge | best-effort opt-in `helpers/live_audio.py` (PCM16 24 kHz probe/chunk/playback); no audio device here |
+| Continuous video stream / Gemini Live | planned (adaptive screenshot stream implemented; WebRTC/Gemini adapter future) |
 
 Read the research and design notes in [`docs/`](docs/):
 
 - [`docs/SKYDIVE_RE.md`](docs/SKYDIVE_RE.md) — what OpenAI Skydive is, what is
   publicly observable, how open-skydive maps to it, and what blood-drive adopts.
+- [`docs/LIVE.md`](docs/LIVE.md) — `blood-drive live`: OpenAI Realtime WebSocket session, adaptive tagged frames, frameId protocol, approval/dry-run/guide semantics, audio bridge, security and mock test instructions.
 - [`docs/PROVIDERS.md`](docs/PROVIDERS.md) — verified provider endpoints, wire
   formats, env precedence, secret rules, action JSON protocol.
 - [`docs/LINUX_WAYLAND.md`](docs/LINUX_WAYLAND.md) — portal, PipeWire, uinput,
@@ -203,6 +206,11 @@ Provider keys are redacted in status and never logged or sent to tesseract.
 # MCP server (newline-delimited JSON-RPC on stdin/stdout)
 ./blood-drive mcp
 ./blood-drive mcp --allow-live   # permits live client-requested input/overlay
+
+# Live OpenAI Realtime session (dry-run by default; see docs/LIVE.md)
+OPENAI_API_KEY=sk-... ./blood-drive live --live --approval auto
+printf 'open the downloads page\n' | OPENAI_API_KEY=sk-... ./blood-drive live --live
+./blood-drive live --audio --live   # best-effort mic/speaker bridge when tools exist
 ```
 
 On Wayland, capture uses `grim` on wlroots compositors, otherwise the portal
@@ -293,6 +301,14 @@ Precedence: CLI flags > process environment > `.env` (or
 | `BLOOD_DRIVE_OVERLAY_SOCKET` | overlay daemon Unix socket (default `$XDG_RUNTIME_DIR/blood-drive-overlay.sock`) |
 | `BLOOD_DRIVE_OVERLAY_IDLE_SECONDS` | idle timeout for the overlay daemon (default 900, `0` disables) |
 | `BLOOD_DRIVE_STOP_FILE` | emergency stop marker (default `$XDG_RUNTIME_DIR/blood-drive-stop`) |
+| `OPENAI_REALTIME_MODEL`, `OPENAI_REALTIME_VOICE` | live Realtime model (default `gpt-realtime`) and audio voice (default `alloy`) |
+| `BLOOD_DRIVE_LIVE_URL` | live WebSocket endpoint override (loopback `ws://` allowed for mocks; custom `wss://` needs `BLOOD_DRIVE_LIVE_ALLOW_CUSTOM=1`) |
+| `BLOOD_DRIVE_LIVE_API_KEY` | key for custom/loopback live endpoints (`OPENAI_API_KEY` is never sent there) |
+| `BLOOD_DRIVE_LIVE_ALLOW_CUSTOM` | `1` permits a non-loopback custom `wss://` live URL |
+| `BLOOD_DRIVE_LIVE_MAX_FPS`, `BLOOD_DRIVE_LIVE_IDLE_MS` | live capture cadence while changing / while unchanged |
+| `BLOOD_DRIVE_LIVE_AUDIO` | `1` enables best-effort audio bridge (same as `--audio`) |
+| `BLOOD_DRIVE_FRAME_HELPER`, `BLOOD_DRIVE_AUDIO_HELPER` | override `helpers/live_frame.py` / `helpers/live_audio.py` paths |
+| `BLOOD_DRIVE_FAKE_VARY` | test-only: fake desktop alternates frame bytes |
 
 Provider presets and verified endpoints are in [`docs/PROVIDERS.md`](docs/PROVIDERS.md).
 Keys are held in process memory only, never written to state files, never
@@ -389,12 +405,17 @@ vision.blood      locate/verify strict reply validation, geometry and prompt pac
 ocr.blood         local tesseract invocation, minimal env and TSV line-box parser
 overlay.blood     persistent overlay daemon protocol/socket client
 stop.blood        emergency stop marker polling and marker write
+stream.blood      adaptive frame hash/skip, 8-digit frameTag footer, frameId validation, tagged-y mapping
+realtime.blood    OpenAI Realtime session.update/items/tool schema, event parser, tool outcomes
+live.blood        `blood-drive live` CLI/session loop, approval queue, audio probe, EOF/signal stop
 agent.blood       capture -> model -> approve -> execute loop + audit/secret floor + stop checks
 mcp.blood         MCP schemas, tools and JSON-RPC dispatch (locate/verify/OCR, undo, stop)
 transport.blood   stdio line/framing loop
 helpers/bd-overlay.c   C Wayland layer-shell + cairo persistent click-through overlay daemon
 helpers/bd-x11-stop.c  C X11 XGrabKey double-Esc emergency-stop helper
 helpers/portal_bridge.py  portal Screenshot/RemoteDesktop/PipeWire JSON helper (python3-gi)
+helpers/live_frame.py     live frame resize + 8-digit footer tagger (stdlib, optional Pillow)
+helpers/live_audio.py     best-effort PCM16 24 kHz mic/speaker bridge helper
 helpers/build-overlay.sh  builds helpers/bd-overlay
 helpers/build-x11-stop.sh builds helpers/bd-x11-stop
 helpers/macos/bd-macos-input.m    C CoreGraphics input + AX tree helper
@@ -405,7 +426,7 @@ helpers/windows/bd-windows-capture.ps1  PowerShell WinForms/System.Drawing scree
 helpers/windows/bd-windows-input.ps1    PowerShell Add-Type SendInput/SetCursorPos input
 helpers/windows/bd-windows-overlay.ps1  PowerShell WPF click-through overlay (PID-file clear)
 helpers/windows/bd-windows-ax.ps1       PowerShell UIAutomation tree dump
-scripts/          probes, mock provider(s), portal/agent/wayland/stop end-to-end scripts, udev helper
+scripts/          probes, mock provider(s), mock Realtime WS server, portal/agent/wayland/live/stop e2e scripts, udev helper
 tests/            fake D-Bus portal, Python helper and MCP locate/verify/OCR integration tests
 safety_tests.blood unit tests for redaction, secret policy, undo, audit and perms
 ```
@@ -428,6 +449,10 @@ sh scripts/e2e_fake_agent.sh
 # MCP locate/verify/OCR integration against local mock vision providers
 # (Chat, Responses, Anthropic; synthetic tesseract, no network/paid keys)
 python3 tests/test_mcp_vision.py
+
+# Live/Realtime text mode against a local mock WebSocket server (fake desktop):
+# session lifecycle, tool execution, stale frameId rejection, default dry-run, EOF
+sh scripts/live-e2e.sh
 
 # Headless Wayland integration: capture + persistent overlay accumulation/text/TTL/clear/stop
 sh scripts/wayland-e2e.sh
@@ -458,9 +483,13 @@ sh scripts/portal-e2e.sh            # needs built ./blood-drive
 2. **Windows hardening**: verify the implemented PowerShell/.NET backend on a
    real Windows host, then add Windows Graphics Capture / streaming and
    multi-display DPI-aligned overlay capture.
-3. **Live/Realtime mode**: stream frames (paced by screen change) and audio to
-   OpenAI Realtime / Gemini Live with tool-call approval, as described in
-   `docs/PROVIDERS.md` §4.
+3. **Live/Realtime hardening**: text-first OpenAI Realtime live mode with
+   adaptive tagged frames, `frameId` stale rejection, approval/dry-run/guide
+   execution and a mock-verified WebSocket client is implemented (`docs/LIVE.md`).
+   Remaining gaps: verify against the official Realtime endpoint with a real
+   key, validate real microphone/speaker hardware and a lower-latency audio
+   bridge, add Gemini Live/Qwen Live adapters, and move from adaptive screenshots
+   to a true streaming video transport where needed.
 4. **Verification hardening for new backends/features**: validate the portal,
    locate/verify/OCR, macOS and Windows helpers on real hardware/providers;
    remaining work is hosted vision verification, live GNOME/KDE + real PipeWire
@@ -481,6 +510,10 @@ sh scripts/portal-e2e.sh            # needs built ./blood-drive
   `desktop_locate` or `desktop_verify` call). Supplied `image_path`/`image_url`
   images are sent to the configured provider only by locate/verify; local OCR
   runs tesseract on this machine with no network request and no provider keys.
+  `blood-drive live` continuously uploads changed tagged screenshots (and
+  microphone/audio when `--audio` works) to the provider; it defaults to
+  dry-run and only executes desktop actions with `--live` under the approval
+  policy. See [`docs/LIVE.md`](docs/LIVE.md).
   Configure `BLOOD_DRIVE_REDACT_REGIONS` / `--redact` for sensitive rectangles;
   redaction is applied before provider upload and in observe/MCP images, but
   anything outside the rectangles is still visible to the model.

@@ -259,7 +259,7 @@ powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass `
 Verified on the Linux test host (not Windows):
 
 - `BLOOD_CPU=generic blood check` — ok.
-- `BLOOD_CPU=generic blood test` — 41 tests, including 6 new pure Windows
+- `BLOOD_CPU=generic blood test` — 51 tests, including 6 pure Windows
   tests in `windows_tests.blood`.
 - `BLOOD_CPU=generic blood lint` — 0 findings.
 - `BLOOD_CPU=generic blood build --release -o blood-drive` — built.

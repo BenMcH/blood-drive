@@ -23,7 +23,7 @@ fn env_flag(name: str) -> bool needs { std.sys.Env } {
 }
 
 fn usage_text() -> str {
-    "blood-drive 0.1.0 — Skydive-style desktop agent (bring your own model tokens)\n\nusage: blood-drive <command> [options]\n\n  agent <goal> [options]            capture -> model -> desktop loop\n      --provider NAME               openai|openai-chat|opencode|opencode-go|openrouter|\n                                    deepseek|anthropic|gemini|ollama|lmstudio|custom\n      --model ID                    model id (or BLOOD_DRIVE_MODEL)\n      --base-url URL                override the provider base URL\n      --protocol STYLE              responses|chat|anthropic (custom endpoints)\n      --max-steps N                 default 12\n      --approval MODE               ask|smart|auto (default smart)\n      --dry-run                     plan only, never inject input\n      --once                        one planning step only\n      --guide-only                  only draw annotations; never inject input\n\n  mcp [--allow-live]                MCP stdio server (newline-delimited JSON-RPC)\n  doctor [--json]                   read-only environment and config check\n  observe [--out PATH]              capture a PNG screenshot\n  ax [--max-depth N]                Windows/macOS Accessibility tree dump as JSON (helper required)\n  move X Y | click X Y | drag X1 Y1 X2 Y2 | scroll DX DY\n  type TEXT | key COMBO             inject a single direct action (pixel coords)\n  act --actions JSON [--live]       validate or execute MCP-style pixel actions\n  annotate --actions JSON           draw annotations (mark/arrow/draw/clear)\n  --help, --version\n\nProviders are configured with .env or process environment:\n  OPENAI_API_KEY, OPENCODE_API_KEY, OPENROUTER_API_KEY, DEEPSEEK_API_KEY,\n  ANTHROPIC_API_KEY, GEMINI_API_KEY, BLOOD_DRIVE_API_KEY + BLOOD_DRIVE_BASE_URL\n  BLOOD_DRIVE_PROVIDER, BLOOD_DRIVE_MODEL, BLOOD_DRIVE_APPROVAL, BLOOD_DRIVE_REGION\n  BLOOD_DRIVE_GUIDE_ONLY, BLOOD_DRIVE_DRY_RUN, BLOOD_DRIVE_APPROVAL\n"
+    "blood-drive 0.1.0 — Skydive-style desktop agent (bring your own model tokens)\n\nusage: blood-drive <command> [options]\n\n  agent <goal> [options]            capture -> model -> desktop loop\n      --provider NAME               openai|openai-chat|opencode|opencode-go|openrouter|\n                                    deepseek|anthropic|gemini|ollama|lmstudio|custom\n      --model ID                    model id (or BLOOD_DRIVE_MODEL)\n      --base-url URL                override the provider base URL\n      --protocol STYLE              responses|chat|anthropic (custom endpoints)\n      --max-steps N                 default 12\n      --approval MODE               ask|smart|auto (default smart)\n      --dry-run                     plan only, never inject input\n      --once                        one planning step only\n      --guide-only                  only draw annotations; never inject input\n\n  live [options]                    continuous screen + OpenAI Realtime session\n      --live | --dry-run            execute desktop actions or validate only (default dry-run)\n      --guide-only                  annotations only; never inject input\n      --approval MODE               ask|smart|auto (default smart)\n      --audio                       best-effort mic/speaker bridge (PCM16 24 kHz)\n      --model ID | --voice NAME     OPENAI_REALTIME_MODEL / OPENAI_REALTIME_VOICE overrides\n      --max-fps N | --idle-ms N | --max-width N   adaptive frame stream pacing\n      --once | --duration SECONDS   stop after first turn / time limit\n      --base-url URL                loopback/custom Realtime endpoint (BLOOD_DRIVE_LIVE_API_KEY)\n\n  mcp [--allow-live]                MCP stdio server (newline-delimited JSON-RPC)\n  doctor [--json]                   read-only environment and config check\n  observe [--out PATH]              capture a PNG screenshot\n  ax [--max-depth N]                Windows/macOS Accessibility tree dump as JSON (helper required)\n  move X Y | click X Y | drag X1 Y1 X2 Y2 | scroll DX DY\n  type TEXT | key COMBO             inject a single direct action (pixel coords)\n  act --actions JSON [--live]       validate or execute MCP-style pixel actions\n  annotate --actions JSON           draw annotations (mark/arrow/draw/clear)\n  --help, --version\n\nProviders are configured with .env or process environment:\n  OPENAI_API_KEY, OPENCODE_API_KEY, OPENROUTER_API_KEY, DEEPSEEK_API_KEY,\n  ANTHROPIC_API_KEY, GEMINI_API_KEY, BLOOD_DRIVE_API_KEY + BLOOD_DRIVE_BASE_URL\n  BLOOD_DRIVE_PROVIDER, BLOOD_DRIVE_MODEL, BLOOD_DRIVE_APPROVAL, BLOOD_DRIVE_REGION\n  BLOOD_DRIVE_GUIDE_ONLY, BLOOD_DRIVE_DRY_RUN, BLOOD_DRIVE_APPROVAL\n  live: OPENAI_REALTIME_MODEL, OPENAI_REALTIME_VOICE, BLOOD_DRIVE_LIVE_URL,\n  BLOOD_DRIVE_LIVE_API_KEY, BLOOD_DRIVE_LIVE_MAX_FPS, BLOOD_DRIVE_LIVE_IDLE_MS\n"
 }
 
 fn config_summary() -> str needs { std.sys.Env, std.sys.Fs } {
@@ -375,7 +375,7 @@ fn cmd_undo(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, s
     0
 }
 
-fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, http.Client, LinuxInput } {
+fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Signals, http.Client, LinuxInput, std.os.Libc } {
     let args: Vec<str> = std.os.args()
     if args.len() < 1 {
         out(usage_text())
@@ -404,6 +404,9 @@ fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proce
     if cmd == "annotate" { return cmd_act_json(args, 1, true) }
     if cmd == "agent" {
         return agent_cli(args, 1)
+    }
+    if cmd == "live" {
+        return live_cli(args, 1)
     }
     let d: Driver = try { detection_driver(true, false)? } catch { BadInput { message } => { errln("config error: ${message}"); return 2 } }
     if cmd == "move" || cmd == "mousemove" {
@@ -461,7 +464,9 @@ pub fn main() -> u8 {
             provide { http.DnsLookup } {
                 provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
                     provide { LinuxInput } {
-                        run_cli()
+                        provide { std.os.Libc } {
+                            run_cli()
+                        }
                     }
                 }
             }

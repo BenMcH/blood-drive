@@ -1,0 +1,322 @@
+namespace blood_drive
+
+/// Adaptive screen-frame stream configuration.
+pub struct StreamConfig {
+    pub max_fps: u64,
+    pub idle_ms: u64,
+    pub max_width: u64,
+    pub tag_frames: bool,
+}
+
+/// One tagged frame ready to send to a live model.
+pub struct StreamFrame {
+    pub png: Vec<u8>,
+    pub frame_id: str,
+    pub revision: u64,
+    pub view: Region,
+    pub source_width: u64,
+    pub source_height: u64,
+    pub image_width: u64,
+    pub image_height: u64,
+    pub content_height: u64,
+    pub footer_height: u64,
+    pub scale_y: f64,
+    pub hash: u64,
+    pub backend: str,
+    pub tagged: bool,
+}
+
+/// Result of validating a model-provided frameId against the stream.
+@derive(Copy, Eq, Show)
+pub enum FrameCheck {
+    Current,
+    Stale,
+    Unknown,
+}
+
+/// Mutable stream state: hashes captured frames, skips unchanged ones, and
+/// remembers recent frame ids so stale model proposals can be rejected.
+pub struct FrameStream {
+    pub revision: u64,
+    pub has_hash: bool,
+    pub last_hash: u64,
+    pub last_frame_id: str,
+    pub recent_ids: Vec<str>,
+    pub emitted: u64,
+    pub skipped: u64,
+}
+
+pub fn stream_config_default() -> StreamConfig {
+    StreamConfig {
+        max_fps: 1,
+        idle_ms: 2000,
+        max_width: 1280,
+        tag_frames: true,
+    }
+}
+
+pub fn FrameStream.new() -> FrameStream {
+    FrameStream {
+        revision: 0,
+        has_hash: false,
+        last_hash: 0,
+        last_frame_id: "",
+        recent_ids: [],
+        emitted: 0,
+        skipped: 0,
+    }
+}
+
+/// Generate a random 8-digit frame id (10_000_000..99_999_999).
+pub fn random_frame_id() -> str needs { std.sys.Random } fails { ToolError } {
+    let n: u64 = try { std.rand.below(90_000_000u64)? } catch {
+        std.os.Errno { .. } => fail tool_error("could not read random bytes for frame id"),
+    }
+    let value: u64 = 10_000_000u64 + n
+    let out: str = ""
+    std.text.push_u64(mut out, value)
+    out
+}
+
+pub fn frame_helper_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_DRIVE_FRAME_HELPER") is .Some(p) && !p.trim().is_empty() {
+        return p.trim().clone()
+    }
+    "helpers/live_frame.py".clone()
+}
+
+pub struct TaggedFrameResult {
+    pub png: Vec<u8>,
+    pub width: u64,
+    pub height: u64,
+    pub content_height: u64,
+    pub footer_height: u64,
+    pub scale_y: f64,
+}
+
+fn stream_meta_u64(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_u64() is .Some(n) { return n }
+        if x.as_i64() is .Some(i) && i >= 0 { return i.to_u64() }
+        if x.as_f64() is .Some(f) && f >= 0.0 { return f.to_u64() }
+    }
+    fallback
+}
+
+fn stream_meta_f64(v: std.json.Value, key: str, fallback: f64) -> f64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_f64() is .Some(f) { return f }
+        if x.as_u64() is .Some(n) { return n.to_f64() }
+        if x.as_i64() is .Some(i) { return i.to_f64() }
+    }
+    fallback
+}
+
+/// Downscale a PNG to `max_width`, append the black frame-id footer, and return
+/// the tagged PNG plus geometry. Requires python3 + helpers/live_frame.py.
+pub fn tag_frame_png(png: Vec<u8>, frame_id: str, max_width: u64) -> TaggedFrameResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ToolError } {
+    let script: str = frame_helper_path()
+    let exists: bool = try { std.sys.Fs.exists(script.clone())? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        fail tool_error("live frame helper not found at ${script} (set BLOOD_DRIVE_FRAME_HELPER)")
+    }
+    let tmp_dir: str = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let stamp: u64 = std.sys.Clock.now()
+    let input_path: str = "${tmp_dir}/blood-drive-frame-in-${stamp}.png"
+    let output_path: str = "${tmp_dir}/blood-drive-frame-out-${stamp}.png"
+    let _ = try { std.sys.Fs.write(input_path.clone(), png)? } catch { std.sys.IoError { .. } => fail tool_error("could not write live frame temp file") }
+    defer {
+        let removed_in: bool = try { std.sys.Fs.remove(input_path.clone())?; true } catch { std.sys.IoError { .. } => false }
+        let removed_out: bool = try { std.sys.Fs.remove(output_path.clone())?; true } catch { std.sys.IoError { .. } => false }
+        let _ = (removed_in, removed_out)
+    }
+    let cmd: std.sys.Command = std.sys.command("python3")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, "--input")
+    std.sys.arg(mut cmd, input_path.clone())
+    std.sys.arg(mut cmd, "--output")
+    std.sys.arg(mut cmd, output_path.clone())
+    std.sys.arg(mut cmd, "--frame-id")
+    std.sys.arg(mut cmd, frame_id.clone())
+    std.sys.arg(mut cmd, "--max-width")
+    std.sys.arg(mut cmd, "${max_width}")
+    std.sys.timeout(mut cmd, 10_000_000_000u64)
+    let out: std.sys.BytesOutput = try { std.sys.run_bytes(cmd, 1_048_576u64)? } catch {
+        std.sys.IoError { .. } => fail tool_error("could not run frame helper (python3 required)"),
+    }
+    let meta_text: str = try { std.text.from_utf8(out.stdout.clone())? } catch { std.Malformed { .. } => "".clone() }
+    match out.status {
+        .Code { code } => if code != 0 {
+            let detail: str = if meta_text.is_empty() { "frame helper failed" } else { meta_text.trim().clone() }
+            fail tool_error("frame tagging failed: ${detail}")
+        },
+        _ => fail tool_error("frame helper did not exit normally"),
+    }
+    let meta: std.json.Value = try { std.json.Value.parse(meta_text)? } catch { std.json.Bad { .. } => fail tool_error("frame helper returned invalid metadata") }
+    let tagged_png: Vec<u8> = try { std.sys.Fs.read(output_path.clone())? } catch { std.sys.IoError { .. } => fail tool_error("frame helper did not write ${output_path}") }
+    let dims: PngInfo = png_dimensions_or(tagged_png.clone(), stream_meta_u64(meta, "width", 0), stream_meta_u64(meta, "height", 0))
+    let width: u64 = stream_meta_u64(meta, "width", dims.width)
+    let height: u64 = stream_meta_u64(meta, "height", dims.height)
+    let content_height: u64 = stream_meta_u64(meta, "content_height", height)
+    let footer_height: u64 = stream_meta_u64(meta, "footer", 0)
+    let scale_y: f64 = stream_meta_f64(meta, "scale_y", 1.0)
+    TaggedFrameResult {
+        png: tagged_png,
+        width,
+        height,
+        content_height,
+        footer_height,
+        scale_y,
+    }
+}
+
+pub fn FrameStream.remember_frame(mut s: FrameStream, id: str) {
+    s.last_frame_id = id.clone()
+    s.recent_ids.push(id.clone())
+    if s.recent_ids.len() > 32 {
+        let keep: Vec<str> = []
+        let start: u64 = s.recent_ids.len() - 16
+        for i in start..s.recent_ids.len() {
+            if s.recent_ids.get_cloned(i) is .Some(v) { keep.push(v.clone()) }
+        }
+        s.recent_ids = keep
+    }
+}
+
+pub fn FrameStream.check_frame_id(s: FrameStream, id: str) -> FrameCheck {
+    if id.is_empty() { return .Unknown }
+    if !s.last_frame_id.is_empty() && id == s.last_frame_id { return .Current }
+    for i in 0..s.recent_ids.len() {
+        if s.recent_ids.get_cloned(i) is .Some(v) && v == id {
+            return .Stale
+        }
+    }
+    .Unknown
+}
+
+/// Ingest one captured observation. Returns `None` when the frame hash matches
+/// the previous capture (unchanged screen, skipped).
+pub fn FrameStream.ingest(mut s: FrameStream, obs: Observation, cfg: StreamConfig) -> Option<StreamFrame> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { ToolError } {
+    let hash_val: u64 = std.hash.fnv1a(obs.png.view_of())
+    if s.has_hash && hash_val == s.last_hash {
+        s.skipped += 1
+        return .None
+    }
+    s.revision += 1
+    let frame_id: str = random_frame_id()?
+    let frame: StreamFrame = if cfg.tag_frames {
+        let tagged: TaggedFrameResult = tag_frame_png(obs.png.clone(), frame_id.clone(), cfg.max_width)?
+        StreamFrame {
+            png: tagged.png,
+            frame_id: frame_id.clone(),
+            revision: s.revision,
+            view: obs.view,
+            source_width: obs.width,
+            source_height: obs.height,
+            image_width: tagged.width,
+            image_height: tagged.height,
+            content_height: tagged.content_height,
+            footer_height: tagged.footer_height,
+            scale_y: tagged.scale_y,
+            hash: hash_val,
+            backend: obs.backend.clone(),
+            tagged: true,
+        }
+    } else {
+        let dims: PngInfo = png_dimensions_or(obs.png.clone(), obs.width, obs.height)
+        StreamFrame {
+            png: obs.png.clone(),
+            frame_id: frame_id.clone(),
+            revision: s.revision,
+            view: obs.view,
+            source_width: obs.width,
+            source_height: obs.height,
+            image_width: dims.width,
+            image_height: dims.height,
+            content_height: dims.height,
+            footer_height: 0,
+            scale_y: 1.0,
+            hash: hash_val,
+            backend: obs.backend.clone(),
+            tagged: false,
+        }
+    }
+    s.has_hash = true
+    s.last_hash = hash_val
+    s.emitted += 1
+    s.remember_frame(frame_id)
+    .Some(frame)
+}
+
+/// Capture once through the Driver and return a new tagged frame when the
+/// screen changed, or `None` when unchanged.
+pub fn FrameStream.poll(mut s: FrameStream, mut d: Driver, cfg: StreamConfig) -> Option<StreamFrame> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Unix, std.sys.Net } fails { ToolError } {
+    let obs: Observation = d.observe()?
+    s.ingest(obs, cfg)?
+}
+
+/// Delay until the next capture: max-fps pacing while changing, idle interval
+/// when the last capture was unchanged.
+pub fn FrameStream.capture_interval_ms(cfg: StreamConfig, changed: bool) -> u64 {
+    let fps: u64 = if cfg.max_fps < 1 { 1 } else { cfg.max_fps }
+    let fast: u64 = std.num.max(1000u64 / fps, 100u64)
+    if changed {
+        fast
+    } else {
+        std.num.max(cfg.idle_ms, fast)
+    }
+}
+
+fn map_live_y(y: f64, scale_y: f64) -> f64 fails { BadInput } {
+    if scale_y == 1.0 { return y }
+    let projected: f64 = y * scale_y
+    if projected > 1000.0 || projected < 0.0 {
+        fail BadInput { message: "target y is in the frame footer or outside the shared screen" }
+    }
+    projected.round()
+}
+
+/// Map actions whose normalized y coordinates refer to the tagged image
+/// (content + footer) back to the screen-normalized coordinate space.
+pub fn map_live_actions(actions: Vec<Action>, scale_y: f64) -> Vec<Action> fails { BadInput } {
+    let out: Vec<Action> = []
+    for i in 0..actions.len() {
+        let a: Action = actions.get_cloned(i) ?? Action.Wait { ms: 0 }
+        let mapped: Action = match a {
+            .Move { x, y } => Action.Move { x, y: map_live_y(y, scale_y)? },
+            .Click { x, y, button, count } => Action.Click { x, y: map_live_y(y, scale_y)?, button, count },
+            .Drag { x, y, x2, y2, button, duration_ms } => Action.Drag {
+                x,
+                y: map_live_y(y, scale_y)?,
+                x2,
+                y2: map_live_y(y2, scale_y)?,
+                button,
+                duration_ms,
+            },
+            .Scroll { x, y, dx, dy } => Action.Scroll {
+                x,
+                y: if y is .Some(v) { .Some(map_live_y(v, scale_y)?) } else { .None },
+                dx,
+                dy,
+            },
+            .Mark { x, y, label, color } => Action.Mark { x, y: map_live_y(y, scale_y)?, label: label.clone(), color: color.clone() },
+            .OverlayText { x, y, text, color, ttl_ms } => Action.OverlayText { x, y: map_live_y(y, scale_y)?, text: text.clone(), color: color.clone(), ttl_ms },
+            .Arrow { x, y, x2, y2 } => Action.Arrow { x, y: map_live_y(y, scale_y)?, x2, y2: map_live_y(y2, scale_y)? },
+            .Draw { points, color } => {
+                let pts: Vec<(f64, f64)> = []
+                for p in points {
+                    pts.push((p.0, map_live_y(p.1, scale_y)?))
+                }
+                Action.Draw { points: pts, color: color.clone() }
+            },
+            .TypeText { text } => Action.TypeText { text: text.clone() },
+            .Key { combo } => Action.Key { combo: combo.clone() },
+            .Wait { ms } => Action.Wait { ms },
+            .Clear => Action.Clear,
+            .Done { text } => Action.Done { text: text.clone() },
+            .Ask { text } => Action.Ask { text: text.clone() },
+        }
+        out.push(mapped)
+    }
+    out
+}
