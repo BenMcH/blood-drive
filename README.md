@@ -107,10 +107,11 @@ AVX2 set `BLOOD_CPU=generic`.
 ```sh
 cd ~/blood/blood-drive
 export BLOOD_CPU=generic
-blood check
-blood test
-blood lint
-blood build --release -o blood-drive
+blood pkg fetch
+blood check --frozen
+blood test --frozen
+blood lint --frozen
+blood build --frozen --release -o blood-drive
 ./blood-drive doctor
 ```
 
