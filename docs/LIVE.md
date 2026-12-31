@@ -269,7 +269,7 @@ Manual approval prompt check (same mock, `--approval ask`):
 - Real microphone/speaker hardware and the audio helper's capture/playback loop
   (no audio device in this container; `helpers/live_audio.py --play` not
   exercised against a real sink).
-- TLS/WebSocket transport relies on Blood 0.0.27's `http.WsConn`/TLS stack
+- TLS/WebSocket transport relies on Blood 0.0.28's `http.WsConn`/TLS stack
   (pre-alpha/unaudited).
 - No Gemini Live/Qwen Live provider yet (`--provider` currently accepts OpenAI
   Realtime; the session interface is intentionally event-based so another
