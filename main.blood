@@ -375,7 +375,7 @@ fn cmd_undo(args: Vec<str>, start: u64) -> u8 needs { std.sys.Env, std.sys.Fs, s
     0
 }
 
-fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Signals, http.Client, LinuxInput, std.os.Libc } {
+fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Signals, http.Client, tls.Tls, LinuxInput, std.os.Libc } {
     let args: Vec<str> = std.os.args()
     if args.len() < 1 {
         out(usage_text())
@@ -462,10 +462,12 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         provide { std.tasks.PoolTasks } {
             provide { http.DnsLookup } {
-                provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-                    provide { LinuxInput } {
-                        provide { std.os.Libc } {
-                            run_cli()
+                provide { tls.Unaudited } {
+                    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                        provide { LinuxInput } {
+                            provide { std.os.Libc } {
+                                run_cli()
+                            }
                         }
                     }
                 }
