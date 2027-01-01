@@ -1,8 +1,8 @@
-# Blood 0.0.28 recipes for blood-drive
+# Blood 0.0.30 recipes for blood-drive
 
 Verified with `BLOOD_CPU=generic` in scratch package `/tmp/bd-probe` (no source changes here).
 Discover APIs with `blood map --sig 'http.*'` / `blood guide packages|std|ffi|language`; sigs in
-`~/.blood/toolchains/v0.0.28/share/skill/{std.sig,pkg.sig,references/}`.
+`~/.blood/toolchains/v0.0.30/share/skill/{std.sig,pkg.sig,references/}`.
 
 ## 0. Manifest wiring
 

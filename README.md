@@ -1,6 +1,6 @@
 # blood-drive
 
-A Skydive-style desktop agent client written in **Blood 0.0.28**. Bring your own
+A Skydive-style desktop agent client written in **Blood 0.0.30**. Bring your own
 model tokens (OpenAI, OpenCode, OpenRouter, DeepSeek, Anthropic, Gemini, Ollama,
 LM Studio or any OpenAI-compatible endpoint) and let the model see the screen,
 click, type, scroll, annotate and finish tasks on your desktop.
@@ -96,12 +96,12 @@ Read the research and design notes in [`docs/`](docs/):
 - [`docs/SAFETY.md`](docs/SAFETY.md) — screenshot redaction, secret-like
   typed-text policy, scroll undo limits, audit log format/privacy and secret
   file permission checks (threat model and limitations).
-- [`docs/BLOOD_RECIPES.md`](docs/BLOOD_RECIPES.md) — verified Blood 0.0.28 API
+- [`docs/BLOOD_RECIPES.md`](docs/BLOOD_RECIPES.md) — verified Blood 0.0.30 API
   recipes used by this implementation.
 
 ## Build and test
 
-Requires Blood 0.0.28 and Clang 16+ (see Blood's install docs). On CPUs without
+Requires Blood 0.0.30 and Clang 16+ (see Blood's install docs). On CPUs without
 AVX2 set `BLOOD_CPU=generic`.
 
 ```sh
